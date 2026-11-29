@@ -3,15 +3,13 @@
 //! L'image figée sert de fond à la sélection de zone : on capture l'écran sous le
 //! curseur avant d'afficher quoi que ce soit, puis on découpe dedans.
 //!
-//! macOS : CoreGraphics direct (`CGDisplayCreateImage`, repli sur
-//! `CGWindowListCreateImage`). Ces fonctions sont marquées obsolètes depuis le SDK 15
-//! (« utilisez ScreenCaptureKit ») mais restent présentes et fonctionnelles à
-//! l'exécution, macOS 26 compris. Elles sont synchrones, rapides (~35 ms pour un
-//! écran Retina, conversion sRGB comprise) et ne tirent aucune dépendance de plus :
-//! `objc2-core-graphics` est déjà dans l'arbre. ScreenCaptureKit
-//! (`SCScreenshotManager`, macOS 14+) est asynchrone, deux fois plus lent (~90 ms,
-//! dont 30 ms d'inventaire `SCShareableContent`) et sa caisse Rust compile un pont
-//! Swift : à garder en réserve le jour où Apple retirera vraiment ces fonctions.
+//! macOS (D7) : ScreenCaptureKit, `SCScreenshotManager captureImageInRect:`
+//! (macOS 15.2+), qui capture le cadre d'un écran sans l'inventaire
+//! `SCShareableContent` de la capture par filtre : aussi rapide que CoreGraphics
+//! (~16 ms par écran Retina, même image au pixel près). Avant macOS 15.2, ou si
+//! ScreenCaptureKit échoue, CoreGraphics comme avant (`CGDisplayCreateImage`,
+//! repli sur `CGWindowListCreateImage`) : fonctions obsolètes depuis le SDK 15
+//! mais présentes à l'exécution, macOS 26 compris.
 //!
 //! Couleurs : l'image brute est dans l'espace de l'écran (P3 « Color LCD » sur un
 //! Mac récent), en BGRA prémultiplié avec des octets de bourrage en fin de ligne.

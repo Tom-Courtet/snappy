@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use ab_glyph::{Font, FontRef, GlyphId, OutlineCurve, PxScale, ScaleFont};
+use ab_glyph::{Font, FontArc, FontRef, GlyphId, OutlineCurve, PxScale, ScaleFont};
 use image::RgbaImage;
 use tiny_skia::{
     BlendMode, FillRule, FilterQuality, IntSize, LineCap, LineJoin, Paint, PathBuilder, Pattern,
@@ -31,6 +31,9 @@ static FONT: LazyLock<FontRef<'static>> = LazyLock::new(|| {
         .expect("police Outfit embarquée valide")
 });
 
+/// Outfit, sous la forme commune aux polices de l'ordinateur ([`crate::fonts`]).
+static OUTFIT: LazyLock<FontArc> = LazyLock::new(|| FontArc::new(FONT.clone()));
+
 /// Police des tampons (icônes Lucide, réduites à celles de l'interface).
 static ICONS: LazyLock<FontRef<'static>> = LazyLock::new(|| {
     FontRef::try_from_slice(include_bytes!("../assets/fonts/Lucide.ttf"))
@@ -38,7 +41,7 @@ static ICONS: LazyLock<FontRef<'static>> = LazyLock::new(|| {
 });
 
 /// Interligne, en multiple de la taille de police.
-const LINE_HEIGHT: f32 = 1.2;
+pub(crate) const LINE_HEIGHT: f32 = 1.2;
 /// Opacité du surligneur.
 const HIGHLIGHT_ALPHA: u8 = 110;
 /// Assombrissement autour du projecteur.
@@ -57,7 +60,7 @@ pub fn text_size(text: &str, size: f32) -> (f32, f32) {
     (width, lines.len() as f32 * size * LINE_HEIGHT)
 }
 
-fn line_width<F: Font>(font: &impl ScaleFont<F>, line: &str) -> f32 {
+pub(crate) fn line_width<F: Font>(font: &impl ScaleFont<F>, line: &str) -> f32 {
     let mut width = 0.0;
     let mut prev = None;
     for c in line.chars() {
@@ -308,7 +311,7 @@ fn draw(
             size,
             boxed: true,
         } => {
-            let (tw, th) = text_size(text, *size);
+            let (tw, th) = crate::fonts::styled(ts_text, &text_size)(text, *size);
             let (px, py) = text_padding(*size);
             let b = Bounds {
                 min: at.offset(-px, -py),
@@ -325,7 +328,12 @@ fn draw(
             size,
             tail,
         } => {
-            let b = bubble_box(*at, text, *size, &text_size);
+            let b = bubble_box(
+                *at,
+                text,
+                *size,
+                &crate::fonts::styled(ts_text, &text_size),
+            );
             if ann.bubble == BubbleKind::Tail {
                 draw_pointer(
                     pixmap,
@@ -906,7 +914,8 @@ fn paint_text(
         draw_glow(pixmap, path, glow, ts);
     }
     pixmap.fill_path(path, &paint(color), FillRule::Winding, ts, None);
-    if style.bold {
+    let bold = crate::fonts::face_of(style).map_or(style.bold, |f| f.fake_bold);
+    if bold {
         // Faux gras : le contour des glyphes, de la couleur du texte.
         pixmap.stroke_path(path, &paint(color), &stroke(size * BOLD), ts, None);
     }
@@ -958,10 +967,16 @@ fn push_outline(
 /// l'alignement des lignes et le soulignement de `style` (le style par défaut donne
 /// le tracé d'origine).
 fn styled_text_path(at: Pt, text: &str, size: f32, style: &TextStyle) -> Option<tiny_skia::Path> {
-    let font = FONT.as_scaled(PxScale::from(size));
+    // Police choisie (D14), sinon Outfit comme avant.
+    let face = crate::fonts::face_of(style);
+    let (base, italic) = match &face {
+        Some(face) => (&face.font, face.fake_italic),
+        None => (&*OUTFIT, style.italic),
+    };
+    let font = base.as_scaled(PxScale::from(size));
     let (sx, sy) = (font.h_scale_factor(), font.v_scale_factor());
-    let slant = if style.italic { ITALIC_SLANT } else { 0.0 };
-    let block = text_size(text, size).0;
+    let slant = if italic { ITALIC_SLANT } else { 0.0 };
+    let block = crate::fonts::measure(base, text, size).0;
     let mut pb = PathBuilder::new();
     for (row, line) in text.split('\n').enumerate() {
         let baseline = at.y
@@ -981,7 +996,7 @@ fn styled_text_path(at: Pt, text: &str, size: f32, style: &TextStyle) -> Option<
             if let Some(prev) = prev {
                 x += font.kern(prev, id);
             }
-            if let Some(outline) = FONT.outline(id) {
+            if let Some(outline) = base.outline(id) {
                 let left = x;
                 push_outline(&mut pb, &outline.curves, |p| {
                     (left + p.x * sx + p.y * sy * slant, baseline - p.y * sy)

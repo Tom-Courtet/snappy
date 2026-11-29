@@ -197,9 +197,10 @@ fn tool_shapes(
                 .collect(),
         }),
         Tool::Text => {
+            let measure = crate::fonts::styled(&style.text_style, &render::text_size);
             let mut size = m.text;
             let fit = |size: f32| {
-                let (tw, th) = render::text_size(SAMPLE_TEXT, size);
+                let (tw, th) = measure(SAMPLE_TEXT, size);
                 let (px, py) = if style.boxed {
                     text_padding(size)
                 } else {
@@ -209,7 +210,7 @@ fn tool_shapes(
             };
             let (bw, bh) = fit(size);
             size *= (w * 0.9 / bw).min(h * 0.85 / bh).min(1.0);
-            let (tw, th) = render::text_size(SAMPLE_TEXT, size);
+            let (tw, th) = measure(SAMPLE_TEXT, size);
             Some(Shape::Text {
                 at: Pt::new(center.x - tw / 2.0, center.y - th / 2.0),
                 text: SAMPLE_TEXT.into(),
@@ -223,12 +224,13 @@ fn tool_shapes(
             } else {
                 0.9
             };
+            let measure = crate::fonts::styled(&style.text_style, &render::text_size);
             let mut size = m.text;
-            let b = bubble_box(Pt::new(0.0, 0.0), SAMPLE_TEXT, size, &render::text_size);
+            let b = bubble_box(Pt::new(0.0, 0.0), SAMPLE_TEXT, size, &measure);
             size *= (w * 0.9 / b.width())
                 .min(h * tail_room / b.height())
                 .min(1.0);
-            let b = bubble_box(Pt::new(0.0, 0.0), SAMPLE_TEXT, size, &render::text_size);
+            let b = bubble_box(Pt::new(0.0, 0.0), SAMPLE_TEXT, size, &measure);
             // `at` : coin du texte ; la boîte déborde de la marge intérieure.
             let cy = if style.bubble == BubbleKind::Tail {
                 h * 0.38

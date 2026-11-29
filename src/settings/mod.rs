@@ -298,7 +298,7 @@ impl Settings {
                         icons::UNDO
                     )),
                 )
-                .on_hover_text("Les trois raccourcis d'origine ; aucun pour les autres actions");
+                .on_hover_text("Les raccourcis d'origine et ceux proposés pour les autres actions");
             if restore.clicked() {
                 self.confirm = Some(Confirm::RestoreHotkeys);
             }
@@ -1080,8 +1080,8 @@ impl Settings {
         let (title, text, action) = match confirm {
             Confirm::RestoreHotkeys => (
                 "Restaurer les raccourcis par défaut ?",
-                "Les trois raccourcis d'origine reviennent ; les autres actions n'ont plus de \
-                 raccourci.",
+                "Les raccourcis d'origine reviennent, avec ceux proposés pour les autres \
+                 actions ; les autres n'ont plus de raccourci.",
                 "Restaurer",
             ),
             Confirm::RestoreSettings => (

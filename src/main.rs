@@ -23,6 +23,7 @@ mod editor;
 mod effects;
 mod emoji;
 mod files;
+mod fonts;
 mod history;
 mod ipc;
 mod model;
@@ -60,8 +61,9 @@ Usage :
   snappy --edit <png>     ouvre une image dans l'éditeur
   snappy --play <mp4>     ouvre une vidéo dans le lecteur (découpe, GIF, image)
   snappy --settings       ouvre les réglages (raccourcis, délai, dossier)
-  snappy --export <png> <sortie.png>
-                          aplatit une capture et ses annotations (.json à côté)
+  snappy --export <png> <sortie.png|.jpg|.webp|.bmp|.tif|.gif>
+                          aplatit une capture et ses annotations (.json à côté),
+                          au format de l'extension de la sortie
   snappy --share <fichier>...
                           feuille de partage (AirDrop, Mail, Messages…)
   snappy --mail <fichier>...
@@ -304,8 +306,13 @@ fn export(input: &std::path::Path, output: &std::path::Path) -> Result<()> {
         &doc,
         Some(&render::assets_dir(input)),
     );
-    history::write_png(output, &img)?;
-    effects::write_dpi(output, doc.dpi);
+    // D36 : le format suit l'extension de la sortie (`.jpg`, `.webp`…) ; PNG pour
+    // une extension inconnue, comme avant.
+    let format = config::ImageFormat::from_path(output).unwrap_or_default();
+    history::write_image(output, &img, format, history::export_jpeg_quality())?;
+    if format == config::ImageFormat::Png {
+        effects::write_dpi(output, doc.dpi);
+    }
     println!(
         "{} ({} annotations)",
         output.display(),

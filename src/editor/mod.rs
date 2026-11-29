@@ -150,13 +150,22 @@ struct TextEditing {
     template: Annotation,
 }
 
+/// État rendu par ⌘Z / ⇧⌘Z : les annotations, et les retouches d'image (D31 :
+/// recadrage, rotation… s'annulent aussi par ⌘Z). Les annotations y sont dans le
+/// repère de l'image de ces retouches.
+#[derive(Clone)]
+struct Snapshot {
+    annotations: Vec<Annotation>,
+    edits: Vec<crate::effects::ImageEdit>,
+}
+
 pub(crate) struct Editor {
     store: Store,
     path: PathBuf,
     base: RgbaImage,
     doc: Doc,
-    undo: Vec<Vec<Annotation>>,
-    redo: Vec<Vec<Annotation>>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
     tool: Tool,
     style: Style,
     presets: Vec<Preset>,
@@ -210,6 +219,8 @@ pub(crate) struct Editor {
     /// et nombre de colonnes.
     tool_cell: egui::Vec2,
     toolbar_cols: usize,
+    /// Recherche dans la liste « Police » des options du texte (D14).
+    font_filter: String,
     /// « Continuer la numérotation depuis cette valeur » : prochaine pastille imposée.
     step_from: Option<u32>,
     /// « Copier une partie de l'image » : le prochain glisser choisit la zone.
@@ -269,6 +280,8 @@ impl Editor {
         let prefs = Prefs::load(&prefs_path);
         let saved_doc = doc.clone();
         let size_seen = (prefs.style.size, prefs.style.stamp_factor());
+        // Liste des polices de l'ordinateur lue en tâche de fond (D14).
+        crate::fonts::warm_up();
         Self {
             hex_input: prefs.style.color.hex(),
             store,
@@ -308,6 +321,7 @@ impl Editor {
             options_pos: None,
             tool_cell: vec2(52.0, 40.0),
             toolbar_cols: 1,
+            font_filter: String::new(),
             step_from: None,
             grab_part: false,
             confirm_delete: false,
@@ -359,7 +373,8 @@ impl Editor {
 
     /// À appeler avant toute modification des annotations.
     fn checkpoint(&mut self) {
-        self.undo.push(self.doc.annotations.clone());
+        let snapshot = self.snapshot();
+        self.undo.push(snapshot);
         if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);
         }
@@ -372,21 +387,52 @@ impl Editor {
         self.rendered = None;
     }
 
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            annotations: self.doc.annotations.clone(),
+            edits: self.doc.edits.clone(),
+        }
+    }
+
+    /// Remet un état de l'historique ; l'état courant est rendu pour l'autre pile.
+    /// Si les retouches diffèrent, l'image de travail est recalculée depuis
+    /// l'original. `Err` (original illisible) : rien n'a changé.
+    fn restore(&mut self, snapshot: Snapshot) -> Result<Snapshot, Snapshot> {
+        let current = self.snapshot();
+        if snapshot.edits != self.doc.edits {
+            match history::read_png(&self.path) {
+                Ok(original) => {
+                    self.base = crate::effects::working_base(original, &snapshot.edits);
+                    self.doc.edits = snapshot.edits;
+                    self.after_edit();
+                }
+                Err(e) => {
+                    self.say(format!("{} {e:#}", icons::WARNING));
+                    return Err(snapshot);
+                }
+            }
+        }
+        self.doc.annotations = snapshot.annotations;
+        self.selected = None;
+        self.changed();
+        Ok(current)
+    }
+
     fn undo(&mut self) {
         if let Some(prev) = self.undo.pop() {
-            self.redo
-                .push(std::mem::replace(&mut self.doc.annotations, prev));
-            self.selected = None;
-            self.changed();
+            match self.restore(prev) {
+                Ok(current) => self.redo.push(current),
+                Err(prev) => self.undo.push(prev),
+            }
         }
     }
 
     fn redo(&mut self) {
         if let Some(next) = self.redo.pop() {
-            self.undo
-                .push(std::mem::replace(&mut self.doc.annotations, next));
-            self.selected = None;
-            self.changed();
+            match self.restore(next) {
+                Ok(current) => self.undo.push(current),
+                Err(next) => self.redo.push(next),
+            }
         }
     }
 
@@ -1372,9 +1418,11 @@ impl Editor {
         } else {
             &edit.text
         };
+        // Mesures dans la police choisie (D14), Outfit sinon.
+        let measure = crate::fonts::styled(&edit.template.text_style, &render::text_size);
         let framed = match edit.kind {
             TextKind::Plain { boxed } => boxed.then(|| {
-                let (w, h) = render::text_size(shown, edit.size);
+                let (w, h) = measure(shown, edit.size);
                 let (px, py) = text_padding(edit.size);
                 crate::model::Bounds {
                     min: edit.at.offset(-px, -py),
@@ -1382,10 +1430,10 @@ impl Editor {
                 }
             }),
             TextKind::Bubble { .. } if edit.template.bubble != crate::model::BubbleKind::Tail => {
-                Some(bubble_box(edit.at, shown, edit.size, &render::text_size))
+                Some(bubble_box(edit.at, shown, edit.size, &measure))
             }
             TextKind::Bubble { tail } => {
-                let b = bubble_box(edit.at, shown, edit.size, &render::text_size);
+                let b = bubble_box(edit.at, shown, edit.size, &measure);
                 let tip = view.to_screen(tail);
                 let c = view.to_screen(b.center());
                 let side = (tip - c).normalized().rot90() * edit.size * 0.45 * view.scale;
@@ -1406,7 +1454,7 @@ impl Editor {
             None => preview::color32(edit.color),
         };
         let at = view.to_screen(edit.at);
-        let font = theme::strong(edit.size * view.scale);
+        let font = preview::text_font(ui.ctx(), &edit.template.text_style, edit.size * view.scale);
         let focus = std::mem::take(&mut edit.focus);
         egui::Area::new(egui::Id::unique("text_edit"))
             .fixed_pos(at - vec2(4.0, 2.0))
@@ -1422,7 +1470,17 @@ impl Editor {
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(4, 2))
                     .show(ui, |ui| {
-                        let width = render::text_size(&edit.text, edit.size).0 * view.scale;
+                        // Largeur du texte tel qu'egui le compose dans le champ.
+                        let laid_out = ui
+                            .painter()
+                            .layout_no_wrap(edit.text.clone(), font.clone(), text_color)
+                            .size()
+                            .x;
+                        let width = (measure(&edit.text, edit.size).0 * view.scale).max(laid_out);
+                        // La zone garde sa largeur de l'image précédente : sans
+                        // cela, le champ ne s'élargit jamais et chaque mot passe à
+                        // la ligne.
+                        ui.set_max_width(width.max(40.0) + 12.0);
                         let response = ui.add(
                             TextEdit::multiline(&mut edit.text)
                                 .font(font)
@@ -1434,6 +1492,11 @@ impl Editor {
                         );
                         if focus {
                             response.request_focus();
+                        }
+                        // La largeur du champ suit le texte : sans nouvelle image,
+                        // les dernières lettres tapées passaient à la ligne.
+                        if response.changed() {
+                            ui.ctx().request_repaint();
                         }
                     });
             });

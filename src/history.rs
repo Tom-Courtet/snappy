@@ -194,6 +194,11 @@ pub fn open_dir(dir: &Path) {
 
 // --- Lot « Réglages, raccourcis, après capture » ------------------------------------
 
+/// Qualité JPEG des réglages, pour `snappy --export x.jpg` (D36).
+pub fn export_jpeg_quality() -> u8 {
+    export_format().1
+}
+
 /// Format et qualité JPEG des exports, d'après la config (lue sans rien écrire).
 fn export_format() -> (ImageFormat, u8) {
     // Les tests ne dépendent pas de la config de la machine.

@@ -1,4 +1,4 @@
-//! macOS : CoreGraphics (voir l'en-tête de [`super`]).
+//! macOS : ScreenCaptureKit, CoreGraphics en secours (voir l'en-tête de [`super`]).
 //!
 //! [`capture_all`] fige tous les écrans d'un coup : un fil par écran pour la copie
 //! et la conversion sRGB (le plus long, ~30 ms par écran Retina), pendant que le
@@ -207,10 +207,72 @@ fn grab_display(id: CGDirectDisplayID, frame: Frame) -> Result<(u32, Frame, Rgba
 }
 
 /// Image brute de l'écran, dans son espace colorimétrique et son format natifs.
-/// `CGDisplayCreateImage` relit l'image de l'écran (~15 ms sur un écran Retina) ;
-/// `CGWindowListCreateImage` recompose les fenêtres (~45 ms), en secours.
-#[allow(deprecated)] // obsolètes depuis le SDK 15, toujours là à l'exécution (voir l'en-tête)
+/// D7 : ScreenCaptureKit quand le système l'offre (macOS 15.2+), sinon
+/// CoreGraphics comme avant.
 fn grab(id: CGDirectDisplayID, frame: &Frame) -> Option<CFRetained<CGImage>> {
+    if sck_available() {
+        match sck_grab(frame) {
+            Ok(image) => return Some(image),
+            Err(e) => log::debug!("ScreenCaptureKit, écran {id} : {e:#} ; essai par CoreGraphics"),
+        }
+    }
+    legacy_grab(id, frame)
+}
+
+/// `SCScreenshotManager captureImageInRect:` existe (macOS 15.2+) : capture d'un
+/// rectangle de l'écran sans l'inventaire `SCShareableContent` (~30 ms) que
+/// demande la capture par filtre.
+fn sck_available() -> bool {
+    use objc2::runtime::AnyClass;
+    use std::sync::OnceLock;
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        AnyClass::get(c"SCScreenshotManager").is_some_and(|class| {
+            class
+                .metaclass()
+                .responds_to(objc2::sel!(captureImageInRect:completionHandler:))
+        })
+    })
+}
+
+/// Capture d'un écran (son cadre en points) par ScreenCaptureKit, à la définition
+/// de l'écran, sans le curseur.
+fn sck_grab(frame: &Frame) -> Result<CFRetained<CGImage>> {
+    use block2::RcBlock;
+    use objc2_foundation::NSError;
+    use objc2_screen_capture_kit::SCScreenshotManager;
+    use std::ptr::NonNull;
+    use std::sync::mpsc;
+
+    let (tx, rx) = mpsc::channel::<Result<CFRetained<CGImage>, String>>();
+    let block = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+        let result = match NonNull::new(image) {
+            // SAFETY : image valide fournie par ScreenCaptureKit ; `retain` la garde
+            // au-delà du bloc.
+            Some(image) => Ok(unsafe { CFRetained::retain(image) }),
+            // SAFETY : erreur valide ou nulle.
+            None => Err(unsafe { error.as_ref() }
+                .map(|e| e.localizedDescription().to_string())
+                .unwrap_or_else(|| "aucune image".into())),
+        };
+        let _ = tx.send(result);
+    });
+    let rect = CGRect::new(
+        CGPoint::new(frame.x, frame.y),
+        CGSize::new(frame.width, frame.height),
+    );
+    // SAFETY : bloc conforme à la signature attendue, gardé vivant par l'appelé.
+    unsafe { SCScreenshotManager::captureImageInRect_completionHandler(rect, Some(&block)) };
+    rx.recv_timeout(std::time::Duration::from_secs(3))
+        .map_err(|_| anyhow::anyhow!("ScreenCaptureKit ne répond pas"))?
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// CoreGraphics : `CGDisplayCreateImage` relit l'image de l'écran (~15 ms sur un
+/// écran Retina) ; `CGWindowListCreateImage` recompose les fenêtres (~45 ms), en
+/// secours.
+#[allow(deprecated)] // obsolètes depuis le SDK 15, toujours là à l'exécution (voir l'en-tête)
+fn legacy_grab(id: CGDirectDisplayID, frame: &Frame) -> Option<CFRetained<CGImage>> {
     use objc2_core_graphics::{CGDisplayCreateImage, CGWindowImageOption, CGWindowListCreateImage};
     CGDisplayCreateImage(id).or_else(|| {
         log::debug!("CGDisplayCreateImage a échoué pour l'écran {id}, essai par les fenêtres");
@@ -946,6 +1008,49 @@ mod tests {
         let image = draw_srgb(&striped_image(2, 2), 4, 4).unwrap();
         assert_eq!(image.dimensions(), (4, 4));
         assert!(image.pixels().all(|p| p[2] == 7 && p[3] == 255));
+    }
+
+    /// D7 : ScreenCaptureKit et CoreGraphics donnent la même image (même
+    /// définition), et leurs durées. Mêmes conditions que [`capture_all_for_real`].
+    /// `cargo test sck_matches_core_graphics -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn sck_matches_core_graphics() {
+        assert!(sck_available(), "macOS 15.2 ou plus récent requis");
+        let (id, frame) = displays()[0];
+        let _ = sck_grab(&frame);
+        let _ = legacy_grab(id, &frame);
+        let time = |f: &dyn Fn() -> CFRetained<CGImage>| {
+            let start = Instant::now();
+            let mut image = f();
+            for _ in 0..4 {
+                image = f();
+            }
+            (image, start.elapsed() / 5)
+        };
+        let (sck, t_sck) = time(&|| sck_grab(&frame).expect("ScreenCaptureKit"));
+        let (cg, t_cg) = time(&|| legacy_grab(id, &frame).expect("CoreGraphics"));
+        eprintln!(
+            "ScreenCaptureKit {}x{} en {t_sck:?} ; CoreGraphics {}x{} en {t_cg:?}",
+            CGImage::width(Some(&sck)),
+            CGImage::height(Some(&sck)),
+            CGImage::width(Some(&cg)),
+            CGImage::height(Some(&cg)),
+        );
+        assert_eq!(CGImage::width(Some(&sck)), CGImage::width(Some(&cg)));
+        assert_eq!(CGImage::height(Some(&sck)), CGImage::height(Some(&cg)));
+        let img = to_srgb_rgba(&sck).unwrap();
+        assert!(img.pixels().any(|p| p[0] != img.get_pixel(0, 0)[0]), "image unie");
+        // Mêmes couleurs, à l'horloge et aux animations près.
+        let old = to_srgb_rgba(&cg).unwrap();
+        let close = img
+            .pixels()
+            .zip(old.pixels())
+            .filter(|(a, b)| (0..3).all(|c| a[c].abs_diff(b[c]) <= 3))
+            .count();
+        let share = close as f64 / img.pixels().len() as f64;
+        eprintln!("pixels identiques à 3 près : {:.2} %", share * 100.0);
+        assert!(share > 0.95);
     }
 
     /// Vraie capture de tous les écrans : autorisation « Enregistrement de

@@ -585,6 +585,9 @@ pub struct TextStyle {
     pub underline: bool,
     pub align: TextAlign,
     pub glow: Option<Glow>,
+    /// Police installée sur l'ordinateur (D14) ; par défaut Outfit, la police de Snappy.
+    #[serde(skip_serializing_if = "crate::fonts::FontName::is_default")]
+    pub font: crate::fonts::FontName,
 }
 
 /// Type de bulle.
@@ -1005,7 +1008,7 @@ impl Annotation {
                 size,
                 boxed,
             } => {
-                let (w, h) = text_size(text, *size);
+                let (w, h) = crate::fonts::styled(&self.text_style, &text_size)(text, *size);
                 let (px, py) = if *boxed {
                     text_padding(*size)
                 } else {
@@ -1022,7 +1025,12 @@ impl Annotation {
                 size,
                 tail,
             } => {
-                let b = bubble_box(*at, text, *size, &text_size);
+                let b = bubble_box(
+                    *at,
+                    text,
+                    *size,
+                    &crate::fonts::styled(&self.text_style, &text_size),
+                );
                 if self.bubble == BubbleKind::Tail {
                     b.union(r(*tail, *tail))
                 } else {
@@ -1140,7 +1148,12 @@ impl Annotation {
                 size,
                 tail,
             } => {
-                let b = bubble_box(*at, text, *size, &text_size);
+                let b = bubble_box(
+                    *at,
+                    text,
+                    *size,
+                    &crate::fonts::styled(&self.text_style, &text_size),
+                );
                 b.expand(tolerance).contains(p)
                     || (self.bubble == BubbleKind::Tail
                         && dist_to_segment(p, b.center(), *tail) <= tolerance * 2.0)
@@ -2030,6 +2043,7 @@ mod tests {
                 size: 4.0,
                 blur: 2.0,
             }),
+            font: crate::fonts::FontName::new("Georgia"),
         };
         a.step_format = StepFormat::Roman;
         a.step_tail = StepTail::Pin;

@@ -518,8 +518,8 @@ impl Editor {
         tab.thumb = None;
     }
 
-    /// Ajoute une retouche : nouvelle image de travail, annotations (et historique
-    /// d'annulation) déplacées avec elle.
+    /// Ajoute une retouche : nouvelle image de travail, annotations déplacées avec
+    /// elle. L'historique garde l'état d'avant (image et annotations).
     pub(super) fn push_edit(&mut self, edit: ImageEdit) {
         self.commit_text();
         self.image.mode = Mode::None;
@@ -534,10 +534,9 @@ impl Editor {
             },
             _ => edit.apply(&self.base),
         };
+        // D31 : la retouche s'annule aussi par ⌘Z.
+        self.checkpoint();
         effects::transform_annotations(&mut self.doc.annotations, &edit, src, false);
-        for snapshot in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            effects::transform_annotations(snapshot, &edit, src, false);
-        }
         let (w, h) = base.dimensions();
         self.doc.edits.push(edit);
         self.base = base;
@@ -562,16 +561,17 @@ impl Editor {
         };
         let base = effects::working_base(original, &self.doc.edits);
         let src = base.dimensions();
+        // ⌘Z remet la retouche retirée (D31).
+        self.doc.edits.push(edit.clone());
+        self.checkpoint();
+        self.doc.edits.pop();
         effects::transform_annotations(&mut self.doc.annotations, &edit, src, true);
-        for snapshot in self.undo.iter_mut().chain(self.redo.iter_mut()) {
-            effects::transform_annotations(snapshot, &edit, src, true);
-        }
         self.base = base;
         self.after_edit();
         self.say(format!("{} Retouche annulée", icons::UNDO));
     }
 
-    fn after_edit(&mut self) {
+    pub(super) fn after_edit(&mut self) {
         self.image.mode = Mode::None;
         self.image.thumb = None;
         self.image.preview = None;

@@ -121,7 +121,12 @@ impl Config {
             Mode::Region => &self.region_hotkey,
             Mode::Screen => &self.screen_hotkey,
             Mode::Previous => &self.previous_hotkey,
-            other => self.extra_hotkeys.get(&other).map_or("", String::as_str),
+            // Pas encore réglé : le raccourci par défaut (D5 / D6). Un raccourci
+            // effacé est gardé vide : il reste sans raccourci.
+            other => self
+                .extra_hotkeys
+                .get(&other)
+                .map_or(DEFAULT_HOTKEYS.get(other), String::as_str),
         }
     }
 
@@ -432,7 +437,7 @@ impl Default for VideoSettings {
 }
 
 impl Config {
-    /// Remet les raccourcis par défaut (les nouvelles actions n'en ont pas).
+    /// Remet les raccourcis par défaut (ceux des autres actions compris, D5 / D6).
     pub fn restore_default_hotkeys(&mut self) {
         self.region_hotkey = DEFAULT_HOTKEYS.region.into();
         self.screen_hotkey = DEFAULT_HOTKEYS.screen.into();
@@ -459,11 +464,32 @@ impl DefaultHotkeys {
             Mode::Region => self.region,
             Mode::Screen => self.screen,
             Mode::Previous => self.previous,
-            // Les nouvelles actions n'ont pas de raccourci par défaut.
-            _ => "",
+            other => NEW_ACTION_HOTKEYS
+                .iter()
+                .find(|(m, _)| *m == other)
+                .map_or("", |(_, k)| k),
         }
     }
 }
+
+/// D5 · macOS : la série `⌃⇧` du bilan, pour les nouvelles actions seulement (les
+/// trois raccourcis d'origine ne changent pas). Les autres actions restent sans
+/// raccourci par défaut.
+#[cfg(target_os = "macos")]
+const NEW_ACTION_HOTKEYS: &[(Mode, &str)] = &[
+    (Mode::Scrolling, "control+shift+Digit5"),
+    (Mode::Video, "control+shift+Digit6"),
+    (Mode::Workspace, "control+shift+KeyW"),
+];
+/// D6 · Windows : les raccourcis de Screenpresso autour d'Impr. écran.
+#[cfg(not(target_os = "macos"))]
+const NEW_ACTION_HOTKEYS: &[(Mode, &str)] = &[
+    (Mode::Window, "alt+PrintScreen"),
+    (Mode::Scrolling, "super+shift+PrintScreen"),
+    (Mode::Video, "control+PrintScreen"),
+    (Mode::VideoRegion, "control+shift+PrintScreen"),
+    (Mode::Workspace, "super+PrintScreen"),
+];
 
 /// macOS : ⌘⇧3, ⌘⇧4 et ⌘⇧5 sont pris par le système ; ⌘⇧1 et ⌘⇧2 sont libres.
 #[cfg(target_os = "macos")]
@@ -810,6 +836,32 @@ mod tests {
         );
         assert_eq!(ImageFormat::from_path(Path::new("d.txt")), None);
         assert_eq!(ImageFormat::from_path(Path::new("sans-extension")), None);
+    }
+
+    #[test]
+    fn new_actions_get_their_default_hotkeys_unless_cleared() {
+        // Ancien fichier : aucun raccourci réglé pour les nouvelles actions.
+        let mut config: Config = serde_json::from_str(r#"{"extra_hotkeys": {}}"#).unwrap();
+        assert_eq!(config.hotkey(Mode::Workspace), DEFAULT_HOTKEYS.get(Mode::Workspace));
+        assert!(!config.hotkey(Mode::Workspace).is_empty());
+        assert!(!config.hotkey(Mode::Video).is_empty());
+        // Sans raccourci par défaut : rien.
+        assert_eq!(config.hotkey(Mode::Ocr), "");
+        // Effacé par l'utilisateur : reste effacé, y compris après relecture.
+        config.hotkey_mut(Mode::Workspace).clear();
+        assert_eq!(config.hotkey(Mode::Workspace), "");
+        let back: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(back.hotkey(Mode::Workspace), "");
+        // Les trois d'origine n'ont pas changé.
+        assert_eq!(config.hotkey(Mode::Region), DEFAULT_HOTKEYS.region);
+        // Tous les raccourcis par défaut sont valides.
+        for mode in Mode::ALL {
+            let text = DEFAULT_HOTKEYS.get(mode);
+            if !text.is_empty() {
+                use std::str::FromStr;
+                assert!(global_hotkey::hotkey::HotKey::from_str(text).is_ok(), "{text}");
+            }
+        }
     }
 
     #[test]

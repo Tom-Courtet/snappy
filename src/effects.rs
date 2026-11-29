@@ -444,11 +444,12 @@ pub fn transform_annotation(ann: &mut Annotation, f: &impl Fn(Pt) -> Pt, factor:
     ann.width *= factor;
     let mv = |p: &mut Pt| *p = f(*p);
     // Texte posé par son coin haut gauche : on déplace son centre.
+    let measure = crate::fonts::styled(&ann.text_style, &render::text_size);
     let recentre = |at: &mut Pt, text: &str, size: &mut f32| {
-        let (w, h) = render::text_size(text, *size);
+        let (w, h) = measure(text, *size);
         let c = f(at.offset(w / 2.0, h / 2.0));
         *size *= factor;
-        let (w, h) = render::text_size(text, *size);
+        let (w, h) = measure(text, *size);
         *at = c.offset(-w / 2.0, -h / 2.0);
     };
     let handled = match &mut ann.shape {

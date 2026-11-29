@@ -16,6 +16,46 @@ use crate::model::{
 use crate::render;
 use crate::ui::theme;
 
+/// Police egui d'un texte : celle choisie dans les options (D14), sinon Outfit
+/// comme avant. Une police de l'ordinateur est ajoutée aux polices d'egui la première
+/// fois qu'on en a besoin (Outfit derrière elle pour les caractères qui lui manquent) ;
+/// en attendant, une image en Outfit.
+pub fn text_font(ctx: &egui::Context, style: &crate::model::TextStyle, size: f32) -> egui::FontId {
+    use egui::epaint::text::FontData;
+    use egui::{FontFamily, FontId};
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    static ADDED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let fallback = theme::strong(size);
+    let Some(family) = style.font.family() else {
+        return fallback;
+    };
+    let key = format!("snappy:{family}:{}:{}", style.bold, style.italic);
+    let id = FontFamily::Name(key.as_str().into());
+    if ctx.fonts(|f| f.definitions().families.contains_key(&id)) {
+        return FontId::new(size, id);
+    }
+    let mut added = ADDED.lock().unwrap_or_else(|e| e.into_inner());
+    if added.get_or_insert_with(HashSet::new).insert(key.clone())
+        && let Some((data, index)) = crate::fonts::face_data(style.font, style.bold, style.italic)
+    {
+        let mut defs = ctx.fonts(|f| f.definitions().clone());
+        let mut list = vec![key.clone()];
+        if let Some(outfit) = defs.families.get(&fallback.family) {
+            list.extend(outfit.iter().cloned());
+        }
+        defs.font_data.insert(
+            key,
+            std::sync::Arc::new(FontData::from_blob(std::sync::Arc::new(data), index)),
+        );
+        defs.families.insert(id, list);
+        ctx.set_fonts(defs);
+        ctx.request_repaint();
+    }
+    fallback
+}
+
 /// Passage des pixels de l'image aux points de l'écran.
 #[derive(Debug, Clone, Copy)]
 pub struct View {
@@ -123,7 +163,7 @@ pub fn paint(painter: &Painter, view: View, ann: &Annotation) {
             boxed,
         } => {
             let text_color = if *boxed {
-                let (w, h) = render::text_size(text, *size);
+                let (w, h) = crate::fonts::styled(&ann.text_style, &render::text_size)(text, *size);
                 let (px, py) = text_padding(*size);
                 let b = Bounds {
                     min: at.offset(-px, -py),
@@ -142,7 +182,7 @@ pub fn paint(painter: &Painter, view: View, ann: &Annotation) {
                 view.to_screen(*at),
                 Align2::LEFT_TOP,
                 text,
-                theme::strong(size * s),
+                text_font(painter.ctx(), &ann.text_style, size * s),
                 text_color,
             );
         }
@@ -152,7 +192,12 @@ pub fn paint(painter: &Painter, view: View, ann: &Annotation) {
             size,
             tail,
         } => {
-            let b = crate::model::bubble_box(*at, text, *size, &render::text_size);
+            let b = crate::model::bubble_box(
+                *at,
+                text,
+                *size,
+                &crate::fonts::styled(&ann.text_style, &render::text_size),
+            );
             if ann.bubble == crate::model::BubbleKind::Tail {
                 pointer(painter, view, b.center(), *tail, size * 0.9, color);
             }
@@ -166,7 +211,7 @@ pub fn paint(painter: &Painter, view: View, ann: &Annotation) {
                 view.to_screen(*at),
                 Align2::LEFT_TOP,
                 text,
-                theme::strong(size * s),
+                text_font(painter.ctx(), &ann.text_style, size * s),
                 text_color,
             );
         }

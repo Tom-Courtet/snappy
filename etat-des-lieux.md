@@ -112,7 +112,7 @@ Statut avant les ajouts : **existe** / **partiel** / **absent** / **différent**
 | Opacité, trait pointillé ou tiret-point | 13.2 | absent | model/render | E | S |
 | Rectangle et ellipse : remplissage extérieur, flou extérieur | 13.2 | partiel (outil Projecteur) | model/render | E | S |
 | Texte : gras, italique, souligné, alignement, halo | 4.2 | absent (texte encadré seulement) | render.rs | E | M |
-| Choix de la police système | 13.2 | absent | – | décision D14 | M |
+| Choix de la police système | 13.2 | fait (29/11/2026, § 14) | fonts.rs | décision D14 | M |
 | Bulle : 3 types | 13.2 | partiel (avec pointe) | model | E | S |
 | Numéro : formats 1/A/i, départ, connecteurs, renumérotation | 4.2 | partiel (pastille + pointe) | model | E | M |
 | Surligneur, main levée, loupe | 4.2 | existe | – | – | – |
@@ -193,9 +193,9 @@ Statut avant les ajouts : **existe** / **partiel** / **absent** / **différent**
 | Barre d'outils de l'éditeur | en haut, avec une barre d'options | à gauche, fenêtre d'options flottante | **garder** (D12, D13) |
 | Préréglages | favoris globaux (8) | palette numérotée par outil | **garder les favoris** et ajouter les préréglages par outil (lot E) |
 | Pipette dans la surcouche | `C` copie l'hexadécimal | `O` pipette, `H` hexadécimal/décimal | **garder C** ; ajouter O, et D pour le décimal (H sert déjà à l'aide) |
-| Raccourcis macOS | ⇧⌘2 / ⇧⌘1 / ⌥⇧⌘2 | `⌃⇧1…` suggérés par le bilan | **garder** ; nouvelles actions sans raccourci par défaut (D5) |
+| Raccourcis macOS | ⇧⌘2 / ⇧⌘1 / ⌥⇧⌘2 | `⌃⇧1…` suggérés par le bilan | **garder** ; nouvelles actions : `⌃⇧5`, `⌃⇧6`, `⌃⇧W` (D5, § 15) |
 | Libellés du menu | « zone » | « région » | **garder « zone »** (D1) |
-| Moteur de capture macOS | CoreGraphics (obsolète, marche encore) | GPU | **garder** pour l'instant (D7) |
+| Moteur de capture macOS | CoreGraphics (obsolète, marche encore) | GPU | **ScreenCaptureKit** depuis le 29/11/2026, CoreGraphics en secours (D7, § 15) |
 
 ## 5. Décisions à prendre
 
@@ -233,10 +233,12 @@ Classées par domaine. Les plus bloquantes sont en tête. « Bloque » indique c
     - c) migrer aussi les 3 raccourcis existants vers `⌃⇧` (remplacement).
   - **Reco : b)**.
   - Bloque : rien (a) est appliqué en attendant).
+  - **Tranché le 29/11/2026 : b)** (voir § 15).
 - **D6 · Raccourcis Windows par défaut des nouvelles actions : ceux de Screenpresso ?**
   - Raccourcis : Alt+Impr. écran fenêtre, Ctrl+Impr. écran vidéo, Ctrl+Maj+Impr. écran zone vidéo, Win+Maj+Impr. écran défilement, Win+Impr. écran espace de travail.
   - **Reco : oui** : ce sont tes habitudes au travail.
   - Bloque : rien.
+  - **Tranché le 29/11/2026 : oui** (voir § 15).
 - **D25 · Signature de l'app macOS**
   - Contexte : la signature « ad hoc » fait perdre les autorisations (Enregistrement de l'écran, Micro, Accessibilité) à chaque nouveau build.
   - Options : a) certificat « Apple Development » gratuit, stable ; b) Developer ID + notarisation (99 $/an, pour distribuer) ; c) rester en ad hoc.
@@ -248,6 +250,7 @@ Classées par domaine. Les plus bloquantes sont en tête. « Bloque » indique c
 - **D7 · Moteur de capture macOS : passer de `CGDisplayCreateImage` (obsolète depuis macOS 15, fonctionne encore) à ScreenCaptureKit (`SCScreenshotManager`) ?**
   - Options : a) migrer maintenant ; b) migrer plus tard dans un lot dédié, avec mesure de la vitesse ; c) ne rien faire.
   - **Reco : b)**.
+  - **Tranché le 29/11/2026 : migré, vitesse mesurée** (voir § 15).
   - Bloque : D11, le HDR, l'exclusion propre des fenêtres.
 - **D8 · Option « capture immédiate au relâchement » (Screenpresso) en plus de la barre d'actions de Snappy ?**
   - **Reco : oui, désactivée par défaut**.
@@ -266,11 +269,14 @@ Classées par domaine. Les plus bloquantes sont en tête. « Bloque » indique c
 
 - **D12 · Barre d'outils en haut (Snappy) ou à gauche (Screenpresso) ?**
   - **Reco : garder en haut**, éventuellement une option plus tard.
+  - **Réglé le 27/11/2026** : en haut par défaut, à gauche ou à droite en option (§ 13).
 - **D13 · Poignée de rotation des objets et fenêtre d'options flottante ?**
   - **Reco** : rotation plus tard (M) ; garder la barre d'options (pas de fenêtre flottante).
+  - **En partie réglé** : la fenêtre flottante existe (« Options de dessin », § 11). Reste ouvert : la rotation.
 - **D14 · Choix de la police du texte parmi les polices système ?**
   - Contexte : ajoute une dépendance (`fontdb`) et du rendu.
   - **Reco : plus tard**, si tu en as l'usage.
+  - **Tranché le 29/11/2026 : oui, polices de l'ordinateur** (voir § 14).
 - **D15 · ⌘C/⌘V dans l'éditeur**
   - Contexte : ⌘C copie l'image aujourd'hui.
   - **Reco** : couper, copier et coller les **objets** par le menu contextuel ; ⌘V colle une image du presse-papiers (ajout). Ne rien changer à ⌘C.
@@ -383,16 +389,16 @@ Tout ce qui suit est **fusionné et compilé** (macOS + Windows), couvert par de
 
 ## 9. Nouvelles décisions (remontées par les lots)
 
-- **D27 · Éditeur, outil Sélection : deux gestes ont changé de sens.** Maj+clic ajoute/retire de la sélection (avant : sélection simple) et glisser dans le vide trace un rectangle de sélection (avant : désélectionnait). Options : a) garder (comme la plupart des éditeurs) ; b) revenir à l'ancien comportement et mettre la multisélection derrière ⌘+clic. **Reco : a)**, mais c'est un changement de l'existant : à toi de dire.
+- **D27 · Éditeur, outil Sélection : deux gestes ont changé de sens.** Maj+clic ajoute/retire de la sélection (avant : sélection simple) et glisser dans le vide trace un rectangle de sélection (avant : désélectionnait). Options : a) garder (comme la plupart des éditeurs) ; b) revenir à l'ancien comportement et mettre la multisélection derrière ⌘+clic. **Reco : a)**, mais c'est un changement de l'existant : à toi de dire. **Tranché le 29/11/2026 : on garde.**
 - **D28 · Icônes manquantes** (polygone, accolade, souris, vidéo, QR, OCR, défilement…) : il faut régénérer la police Lucide (télécharger `lucide-static` sur npm + fontTools). En attendant, icônes voisines ou texte. **Reco : oui**, une seule régénération.
 - **D29 · ⌘+ / ⌘− pour la taille du texte** : egui s'en sert pour zoomer toute l'interface ; boutons A− / A+ à la place. **Reco : garder.**
 - **D30 · Plein écran de l'éditeur** : F11 est pris par macOS (« Afficher le bureau »). Ajouter ⌃⌘F ? **Reco : oui.**
-- **D31 · ⌘Z et les retouches d'image** (recadrage, rotation…) : aujourd'hui « Annuler la dernière retouche » à part. **Reco : les mettre dans ⌘Z.**
+- **D31 · ⌘Z et les retouches d'image** (recadrage, rotation…) : aujourd'hui « Annuler la dernière retouche » à part. **Reco : les mettre dans ⌘Z.** **Tranché le 29/11/2026 : oui, fait (§ 15).**
 - **D32 · « Changer l'image principale »** garde le chemin du fichier choisi. **Reco : copier le fichier dans `<capture>.assets/`.**
 - **D33 · Espace de travail : tri** du plus ancien au plus récent (Screenpresso) ou le plus récent en haut ? Et fermeture de la fenêtre quand on ouvre l'éditeur (Screenpresso) ? **Reco : récent en haut ; garder la fermeture.**
 - **D34 · Vidéo : le raccourci** démarre/arrête (Screenpresso : pause/reprise). Mémoriser les cases Micro / Son système de la barre ? **Reco : garder démarrer/arrêter ; mémoriser.**
 - **D35 · Vidéo sous macOS 14** : pas de vidéo (SCRecordingOutput exige 15). Voir D18.
-- **D36 · `snappy --export x.jpg`** écrit du PNG : choisir le format d'après l'extension ? **Reco : oui.**
+- **D36 · `snappy --export x.jpg`** écrit du PNG : choisir le format d'après l'extension ? **Reco : oui.** **Tranché le 29/11/2026 : oui, fait (§ 15).**
 - **D37 · Notification « Capture enregistrée »** passe par osascript et s'affiche au nom de « Éditeur de script ». Faire une vraie notification (UserNotifications, demande d'autorisation) ? **Reco : oui, plus tard.**
 - **D38 · Cadre en pointillés** autour de la zone pendant la capture défilante (comme la vidéo). **Reco : oui, petit lot.**
 - **D39 · Données sensibles** : inclure les empreintes hexadécimales (hash de commit) ? **Reco : non.**
@@ -413,14 +419,14 @@ Tout ce qui suit est **fusionné et compilé** (macOS + Windows), couvert par de
 - **8 poignées carrées** autour de la forme sélectionnée (coins et milieux), comme Screenpresso : rectangles, ellipses, surligneur, projecteur, flou, pixelisation, accolades, images, crayon, textes, tampons. Les bords n'étirent que dans un sens ; textes, tampons et images gardent leurs proportions (taille de police ou du tampon), ⇧ les garde pour toutes les formes. Les flèches, lignes, polygones, bulles, pastilles et loupes gardent leurs poignées rondes.
 - Les 4 poignées rondes des coins des rectangles (et des formes de la même famille) sont remplacées par ces carrés (demande du propriétaire).
 - **Carré orange en haut à droite** : un clic ouvre **« Options de dessin »** à côté de la forme : couleur, opacité, épaisseur, taille du texte ou du tampon, coins arrondis (en pixels), puis les options de la barre pour cette forme (plein, ombre, type de trait…). Sur une forme à cadre, le carré est aussi la poignée du coin : un glisser l'étire. Un clic ailleurs sur l'image ferme la fenêtre.
-- **D42 · Changer la couleur ne remet plus la taille à S / M / L.** Avant, toute retouche du style d'une annotation sélectionnée (couleur, ombre…) lui redonnait l'épaisseur et la taille de S / M / L. Désormais seule la taille change quand on clique S, M ou L (ou 1, 2, 3) ou qu'on tire le curseur des tampons ; sinon l'annotation garde sa taille (indispensable pour qu'une forme étirée ou réglée au pixel le reste). **Reco : garder** ; à toi de dire si tu préfères l'ancien comportement.
+- **D42 · Changer la couleur ne remet plus la taille à S / M / L.** Avant, toute retouche du style d'une annotation sélectionnée (couleur, ombre…) lui redonnait l'épaisseur et la taille de S / M / L. Désormais seule la taille change quand on clique S, M ou L (ou 1, 2, 3) ou qu'on tire le curseur des tampons ; sinon l'annotation garde sa taille (indispensable pour qu'une forme étirée ou réglée au pixel le reste). **Reco : garder** ; à toi de dire si tu préfères l'ancien comportement. **Tranché le 29/11/2026 : on garde** (la taille ne change plus avec la couleur).
 - **Remplissage de -100 % à 100 %** (rectangles, ellipses, polygones), dans « Options de dessin » : vers la droite l'intérieur se remplit de la couleur de la forme, de plus en plus opaque ; vers la gauche c'est tout l'extérieur qui se remplit (à -100 %, tout est couvert sauf la forme). Le bouton « Plein » de la barre reste et remet le curseur à plein ou vide. Les anciens fichiers « pleins » restent pleins.
 - **Cotes** (5e et 6e formes de flèche), toujours droites, avec **lignes de rappel** fines aux deux bouts : « cote » ↔ (pointes vers l'extérieur) et « cote par l'extérieur » →← (pointes vers l'intérieur, trait qui dépasse). La poignée du milieu règle la longueur des rappels et leur côté. La « Double pointe » existante ne change pas (elle se courbe et n'a pas de rappels).
 
 ## 12. Cotes réglables bout par bout, grandes barres (27/11/2026)
 
 - **Cotes : une poignée par élément.** En plus des deux bouts et du milieu, chaque ligne de rappel a une poignée à son extrémité (sa longueur et son côté, indépendamment de l'autre), et la cote par l'extérieur a une poignée au bout de chaque dépassement du trait (jamais plus court que la pointe). La poignée du milieu, une fois un rappel réglé seul, décale les deux ensemble en gardant leur écart ; avant cela elle fait exactement ce qu'elle faisait. Les cotes déjà enregistrées s'ouvrent à l'identique et une cote sans réglage bout par bout s'enregistre comme avant.
-- **D43 · Barres d'outils et d'options plus grandes** (demande du propriétaire) : icônes, vignettes et pastilles ×1,3, textes un peu plus grands, plus d'air. Sur une fenêtre étroite, la barre d'options passe plus tôt sur deux lignes. L'ancienne taille reste disponible : ⚙ de la barre de titre → « Barres d'outils : Compactes ». **Reco : grandes par défaut**, comme demandé ; dis-moi si tu préfères l'inverse ou une autre taille.
+- **D43 · Barres d'outils et d'options plus grandes** (demande du propriétaire) : icônes, vignettes et pastilles ×1,3, textes un peu plus grands, plus d'air. Sur une fenêtre étroite, la barre d'options passe plus tôt sur deux lignes. L'ancienne taille reste disponible : ⚙ de la barre de titre → « Barres d'outils : Compactes ». **Reco : grandes par défaut**, comme demandé ; dis-moi si tu préfères l'inverse ou une autre taille. **Tranché le 29/11/2026 : grandes barres par défaut.**
 
 ## 13. Retours de la vidéo du 26/11/2026 (27/11/2026)
 
@@ -431,3 +437,25 @@ Tout ce qui suit est **fusionné et compilé** (macOS + Windows), couvert par de
 - **D44 · Échap revient à l'outil Sélection** (demande du propriétaire). Échap arrête toujours la pipette en premier, ferme une fenêtre flottante ouverte (options de dessin, préréglages, tampons) sans rien d'autre, sinon désélectionne **et** repasse en Sélection (comme V). Un polygone en cours est terminé, comme quand on change d'outil.
 - **Clic droit sur une forme → Préréglages** : « Enregistrer comme nouveau préréglage » (le style de la forme, dans les préréglages de son outil) et « Remplacer un préréglage » (vignettes numérotées).
 - **Place de la barre d'outils** : ⚙ de la barre de titre → « En haut » (d'origine, par défaut), « À gauche », « À droite ». En colonne, elle passe sur deux colonnes (ou trois) quand la fenêtre est trop basse ; les panneaux de préréglages et de tampons s'ouvrent à côté d'elle. Le réglage est dans l'éditeur (avec la taille des barres), pas dans la fenêtre Réglages : dis-moi si tu le veux aussi là-bas.
+
+## 14. Police des textes (29/11/2026)
+
+- **D14 tranchée : choix de la police parmi celles installées sur l'ordinateur** (demande du propriétaire). Liste « Police » au début des options du texte et des bulles (barre d'options et « Options de dessin »), avec une recherche. **Outfit reste la police par défaut** (« Outfit (Snappy) » en tête de liste) : les textes existants et les nouveaux textes sans choix se dessinent exactement comme avant.
+- Liste lue par la crate `fontdb` (dossiers de polices de macOS et de Windows), une fois, en tâche de fond à l'ouverture de l'éditeur (139 familles sur le Mac de test, en 23 ms). Les polices cachées du système et celles sans lettres latines (braille…) sont écartées.
+- Gras / italique : la vraie graisse ou le vrai italique de la famille s'il existe, sinon le faux gras et la pente de Snappy, comme pour Outfit.
+- La police est enregistrée avec le texte (nom de la famille) et suit les préréglages et le dernier style utilisé. **Un projet ouvert sur un ordinateur qui n'a pas la police affiche le texte en Outfit** (l'infobulle de la liste le signale) ; les images déjà exportées ne changent pas.
+- Pendant la saisie, le champ montre le texte dans la police choisie.
+- **Bug corrigé au passage · le champ de saisie du texte ne s'élargissait pas** : chaque mot passait à la ligne pendant la frappe (avec Outfit aussi). Le champ suit maintenant la largeur du texte.
+- Non essayé sous Windows (compilé seulement).
+
+## 15. Décisions du 29/11/2026
+
+Tranchées par le propriétaire : D5, D6, D7, D27, D31, D36, D42, D43 (on garde D27, D42 et D43 tels qu'ils sont). D12 et D13 notées comme réglées par les changements du 26-27/11.
+
+- **D5 · Raccourcis macOS par défaut des nouvelles actions** : `⌃⇧5` capture défilante, `⌃⇧6` vidéo, `⌃⇧W` espace de travail (la série du bilan). Les trois raccourcis d'origine ne changent pas ; les autres actions restent sans raccourci par défaut.
+- **D6 · Raccourcis Windows par défaut** (ceux de Screenpresso) : Alt+Impr. écran fenêtre, Win+Maj+Impr. écran défilement, Ctrl+Impr. écran vidéo, Ctrl+Maj+Impr. écran vidéo d'une nouvelle zone, Win+Impr. écran espace de travail. Win+Impr. écran est aussi un raccourci de Windows : s'il est refusé, les réglages l'indiquent (« Inactif : déjà pris »).
+- Ces raccourcis s'appliquent aussi aux réglages existants tant que l'action n'a pas été réglée. Un raccourci effacé reste effacé. « Restaurer les raccourcis par défaut » les remet.
+- **D7 · Capture macOS par ScreenCaptureKit** (`SCScreenshotManager captureImageInRect:`, macOS 15.2+). Mesuré sur un écran Retina : 16 ms contre 15,6 ms pour CoreGraphics, même définition, image identique au pixel près. Avant macOS 15.2, ou si ScreenCaptureKit échoue, CoreGraphics comme avant. D11 (masquer les icônes du bureau) reste à décider.
+- **D31 · ⌘Z annule aussi les retouches d'image** (recadrage, rotation, miroir, redimensionnement…) : l'image et les annotations reviennent ensemble ; ⇧⌘Z refait. Le bouton « Annuler la dernière » de l'onglet Image reste, et ⌘Z peut le défaire.
+- **D36 · `snappy --export`** écrit le format de l'extension de la sortie (`.jpg`, `.webp`, `.bmp`, `.tif`, `.gif`, `.png`), qualité JPEG des réglages ; extension inconnue : PNG comme avant.
+- Non essayé sous Windows (compilé seulement) ; raccourcis Windows non essayés.

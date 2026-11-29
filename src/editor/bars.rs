@@ -919,7 +919,9 @@ impl Editor {
         use crate::model::{Glow, Rgba, TextAlign};
         let mut changed = false;
         let density = self.density;
+        let filter = &mut self.font_filter;
         let t = &mut self.style.text_style;
+        changed |= font_choice(ui, &mut t.font, filter);
         for (on, text, tip) in [
             (&mut t.bold, word("G").strong(), "Gras"),
             (&mut t.italic, word("I").italics(), "Italique"),
@@ -1164,4 +1166,55 @@ impl Editor {
             self.zoom = Some(pct / 100.0 / self.density);
         }
     }
+}
+
+/// Liste « Police » des options du texte (D14) : Outfit, la police de Snappy, puis
+/// les polices de l'ordinateur, avec une recherche. Vrai si la police a changé.
+fn font_choice(ui: &mut Ui, font: &mut crate::fonts::FontName, filter: &mut String) -> bool {
+    use crate::fonts::{self, FontName};
+    let mut changed = false;
+    let current = font.label();
+    let response = egui::ComboBox::from_id_salt("police_texte")
+        .selected_text(&current)
+        .width(130.0 * scale())
+        .height(360.0)
+        // Un clic dans la recherche ne doit pas refermer la liste.
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show_ui(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(filter)
+                    .hint_text("Rechercher une police")
+                    .desired_width(200.0),
+            );
+            if ui
+                .selectable_label(font.is_default(), fonts::DEFAULT_LABEL)
+                .clicked()
+            {
+                *font = FontName::default();
+                changed = true;
+                ui.close();
+            }
+            ui.separator();
+            let wanted = filter.trim().to_lowercase();
+            let selected = font.family();
+            for family in fonts::families() {
+                if !wanted.is_empty() && !family.to_lowercase().contains(&wanted) {
+                    continue;
+                }
+                let on = selected.as_deref() == Some(family.as_str());
+                if ui.selectable_label(on, family).clicked() {
+                    *font = FontName::new(family);
+                    changed = true;
+                    ui.close();
+                }
+            }
+        })
+        .response;
+    let missing = !font.is_default() && fonts::face(*font, false, false).is_none();
+    response.on_hover_text(if missing {
+        "Police absente de cet ordinateur : le texte s'affiche en Outfit"
+    } else {
+        "Police du texte"
+    });
+    changed
 }
