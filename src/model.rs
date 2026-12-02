@@ -489,6 +489,10 @@ pub struct Annotation {
     /// vide, comme avant).
     #[serde(default, skip_serializing_if = "is_default")]
     pub fill_level: f32,
+    /// Textes : largeur du cadre, en pixels de l'image ; le texte passe à la ligne
+    /// pour y tenir. `None` : une ligne par ligne tapée, comme avant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_width: Option<f32>,
 }
 
 impl Annotation {
@@ -509,6 +513,48 @@ impl Annotation {
             step_tail: StepTail::Pointer,
             text_color: None,
             fill_level: 0.0,
+            text_width: None,
+        }
+    }
+
+    /// Texte d'un [`Shape::Text`] tel qu'affiché : avec les retours à la ligne
+    /// automatiques de sa largeur ([`Annotation::text_width`]).
+    pub fn shown_text<'a>(
+        &self,
+        text: &'a str,
+        size: f32,
+        measure: &impl Fn(&str, f32) -> (f32, f32),
+    ) -> std::borrow::Cow<'a, str> {
+        match self.text_width {
+            Some(width) if matches!(self.shape, Shape::Text { .. }) => {
+                std::borrow::Cow::Owned(wrap_text(text, size, width, measure))
+            }
+            _ => std::borrow::Cow::Borrowed(text),
+        }
+    }
+
+    /// Largeur et hauteur du bloc d'un [`Shape::Text`] : la largeur réglée s'il en
+    /// a une (un mot plus large qu'elle l'élargit), sinon celle du texte.
+    pub fn text_block(
+        &self,
+        text: &str,
+        size: f32,
+        measure: &impl Fn(&str, f32) -> (f32, f32),
+    ) -> (f32, f32) {
+        let (w, h) = measure(&self.shown_text(text, size, measure), size);
+        (self.text_width.map_or(w, |tw| tw.max(w)), h)
+    }
+
+    /// Étire un texte jusqu'au cadre `to` : la largeur change (retour à la
+    /// ligne), la taille de police non. Le bord gauche suit le cadre.
+    pub fn set_text_width(&mut self, to: Bounds) {
+        if let Shape::Text {
+            at, size, boxed, ..
+        } = &mut self.shape
+        {
+            let pad = if *boxed { text_padding(*size).0 } else { 0.0 };
+            at.x = to.min.x + pad;
+            self.text_width = Some((to.width() - 2.0 * pad).max(*size));
         }
     }
 
@@ -588,6 +634,19 @@ pub struct TextStyle {
     /// Police installée sur l'ordinateur (D14) ; par défaut Outfit, la police de Snappy.
     #[serde(skip_serializing_if = "crate::fonts::FontName::is_default")]
     pub font: crate::fonts::FontName,
+    /// Contour de la couleur contrastée autour d'un texte sans fond. `None` : texte
+    /// enregistré avant ce réglage, qui garde son contour ; les nouveaux textes
+    /// reçoivent `Some(false)` (voir [`TextStyle::has_outline`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outline: Option<bool>,
+}
+
+impl TextStyle {
+    /// Le texte sans fond est entouré d'un contour (comme tous les textes d'avant
+    /// le réglage).
+    pub fn has_outline(&self) -> bool {
+        self.outline.unwrap_or(true)
+    }
 }
 
 /// Type de bulle.
@@ -1008,7 +1067,8 @@ impl Annotation {
                 size,
                 boxed,
             } => {
-                let (w, h) = crate::fonts::styled(&self.text_style, &text_size)(text, *size);
+                let measure = crate::fonts::styled(&self.text_style, &text_size);
+                let (w, h) = self.text_block(text, *size, &measure);
                 let (px, py) = if *boxed {
                     text_padding(*size)
                 } else {
@@ -1539,6 +1599,49 @@ impl Annotation {
     }
 }
 
+/// Coupe `text` en lignes d'au plus `width` pixels (à la taille `size`) : aux
+/// espaces, et à l'intérieur d'un mot plus large que la ligne. Les retours à la
+/// ligne tapés sont gardés.
+pub fn wrap_text(
+    text: &str,
+    size: f32,
+    width: f32,
+    measure: &impl Fn(&str, f32) -> (f32, f32),
+) -> String {
+    let fits = |s: &str| measure(s, size).0 <= width;
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        for word in paragraph.split(' ') {
+            let candidate = if line.is_empty() {
+                word.to_owned()
+            } else {
+                format!("{line} {word}")
+            };
+            if fits(&candidate) {
+                line = candidate;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            // Mot trop large pour une ligne entière : coupé entre deux lettres.
+            for c in word.chars() {
+                let mut longer = line.clone();
+                longer.push(c);
+                if !line.is_empty() && !fits(&longer) {
+                    lines.push(std::mem::take(&mut line));
+                    line.push(c);
+                } else {
+                    line = longer;
+                }
+            }
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
 /// Cadre d'une bulle : le texte et ses marges.
 pub fn bubble_box(at: Pt, text: &str, size: f32, text_size: &impl TextSize) -> Bounds {
     let (w, h) = text_size(text, size);
@@ -1765,6 +1868,64 @@ mod tests {
         // Bord du haut, proportions gardées : centré horizontalement.
         let b = drag_frame(r, 1, Pt::new(0.0, -10.0), true);
         assert_eq!((b.min, b.max), (Pt::new(-10.0, -10.0), Pt::new(70.0, 30.0)));
+    }
+
+    /// Mesure factice : 10 px par caractère, 12 px par ligne.
+    fn mono(text: &str, _: f32) -> (f32, f32) {
+        let lines: Vec<&str> = text.split('\n').collect();
+        let w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+        (w as f32 * 10.0, lines.len() as f32 * 12.0)
+    }
+
+    #[test]
+    fn text_wraps_at_spaces_and_inside_long_words() {
+        assert_eq!(wrap_text("un deux trois", 10.0, 70.0, &mono), "un deux\ntrois");
+        assert_eq!(wrap_text("abcdefgh", 10.0, 30.0, &mono), "abc\ndef\ngh");
+        // Retours tapés gardés ; texte qui tient : inchangé.
+        assert_eq!(wrap_text("a b\nc", 10.0, 200.0, &mono), "a b\nc");
+    }
+
+    #[test]
+    fn stretching_a_text_sets_its_width_and_keeps_its_size() {
+        let mut a = ann(Shape::Text {
+            at: Pt::new(10.0, 10.0),
+            text: "un deux trois".into(),
+            size: 10.0,
+            boxed: false,
+        });
+        // Sans largeur : une seule ligne, comme avant.
+        assert_eq!(a.bounds(mono).width(), 130.0);
+        let from = a.frame(mono).unwrap();
+        a.set_text_width(Bounds::from_corners(from.min, Pt::new(80.0, from.max.y)));
+        assert_eq!(a.text_width, Some(70.0));
+        let Shape::Text { size, .. } = a.shape else {
+            unreachable!()
+        };
+        assert_eq!(size, 10.0);
+        // Deux lignes, cadre de la largeur réglée.
+        let b = a.bounds(mono);
+        assert_eq!((b.width(), b.height()), (70.0, 24.0));
+        assert_eq!(a.shown_text("un deux trois", 10.0, &mono), "un deux\ntrois");
+        // Enregistré, puis relu à l'identique ; absent pour un texte sans largeur.
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(json.contains("text_width"));
+        assert_eq!(serde_json::from_str::<Annotation>(&json).unwrap(), a);
+        let plain = ann(rect(Pt::new(0.0, 0.0), Pt::new(1.0, 1.0)));
+        assert!(!serde_json::to_string(&plain).unwrap().contains("text_width"));
+    }
+
+    #[test]
+    fn older_texts_keep_their_outline() {
+        // Fichier d'avant le réglage : pas de champ, le contour reste.
+        let old: TextStyle = serde_json::from_str("{}").unwrap();
+        assert!(old.has_outline());
+        let off = TextStyle {
+            outline: Some(false),
+            ..TextStyle::default()
+        };
+        assert!(!off.has_outline());
+        let back: TextStyle = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert_eq!(back, off);
     }
 
     #[test]
@@ -2044,6 +2205,7 @@ mod tests {
                 blur: 2.0,
             }),
             font: crate::fonts::FontName::new("Georgia"),
+            outline: Some(false),
         };
         a.step_format = StepFormat::Roman;
         a.step_tail = StepTail::Pin;

@@ -706,6 +706,9 @@ impl Editor {
         // Options du lot « annotations » : celles du texte modifié (ou du style).
         ann.opacity = edit.template.opacity;
         ann.text_style = edit.template.text_style;
+        if matches!(ann.shape, Shape::Text { .. }) {
+            ann.text_width = edit.template.text_width;
+        }
         if matches!(ann.shape, Shape::Bubble { .. }) {
             ann.bubble = edit.template.bubble;
         }
@@ -1420,9 +1423,21 @@ impl Editor {
         };
         // Mesures dans la police choisie (D14), Outfit sinon.
         let measure = crate::fonts::styled(&edit.template.text_style, &render::text_size);
+        // Texte à largeur réglée : retours à la ligne automatiques.
+        let wrap_width = match edit.kind {
+            TextKind::Plain { .. } => edit.template.text_width,
+            TextKind::Bubble { .. } => None,
+        };
         let framed = match edit.kind {
             TextKind::Plain { boxed } => boxed.then(|| {
-                let (w, h) = measure(shown, edit.size);
+                let (w, h) = match wrap_width {
+                    Some(tw) => {
+                        let wrapped = crate::model::wrap_text(shown, edit.size, tw, &measure);
+                        let (w, h) = measure(&wrapped, edit.size);
+                        (w.max(tw), h)
+                    }
+                    None => measure(shown, edit.size),
+                };
                 let (px, py) = text_padding(edit.size);
                 crate::model::Bounds {
                     min: edit.at.offset(-px, -py),
@@ -1476,7 +1491,11 @@ impl Editor {
                             .layout_no_wrap(edit.text.clone(), font.clone(), text_color)
                             .size()
                             .x;
-                        let width = (measure(&edit.text, edit.size).0 * view.scale).max(laid_out);
+                        let width = match wrap_width {
+                            // Largeur réglée : le champ la garde et passe à la ligne.
+                            Some(tw) => tw * view.scale,
+                            None => (measure(&edit.text, edit.size).0 * view.scale).max(laid_out),
+                        };
                         // La zone garde sa largeur de l'image précédente : sans
                         // cela, le champ ne s'élargit jamais et chaque mot passe à
                         // la ligne.

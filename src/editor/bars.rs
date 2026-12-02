@@ -677,7 +677,10 @@ impl Editor {
                     changed = true;
                 }
             }
-            Tool::Text | Tool::Bubble => changed |= self.text_style_options(ui),
+            Tool::Text | Tool::Bubble => {
+                let outline = tool == Tool::Text && !self.style.boxed;
+                changed |= self.text_style_options(ui, outline);
+            }
             Tool::Step => {
                 for (format, label, tip) in [
                     (StepFormat::Number, "1", "1, 2, 3…"),
@@ -914,8 +917,9 @@ impl Editor {
         }
     }
 
-    /// Gras, italique, souligné, alignement, lueur, et A− / A+ sur le texte sélectionné.
-    fn text_style_options(&mut self, ui: &mut Ui) -> bool {
+    /// Police, gras, italique, souligné, alignement, contour (`outline` : texte sans
+    /// fond), lueur, et A− / A+ sur le texte sélectionné.
+    fn text_style_options(&mut self, ui: &mut Ui, outline: bool) -> bool {
         use crate::model::{Glow, Rgba, TextAlign};
         let mut changed = false;
         let density = self.density;
@@ -948,6 +952,19 @@ impl Editor {
             })
             .response
             .on_hover_text("Alignement des lignes");
+        if outline {
+            // Sans réglage (`None`) : un texte d'avant garde son contour, un nouveau
+            // texte n'en a pas.
+            let existing = self.selected.is_some();
+            let on = t.outline.unwrap_or(existing);
+            if choice(ui, on, word("Contour"))
+                .on_hover_text("Contour clair ou foncé autour du texte")
+                .clicked()
+            {
+                t.outline = Some(!on);
+                changed = true;
+            }
+        }
         let glowing = t.glow.is_some();
         ui.menu_button(
             word("Lueur").color(if glowing {

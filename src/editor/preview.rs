@@ -17,7 +17,7 @@ use crate::render;
 use crate::ui::theme;
 
 /// Police egui d'un texte : celle choisie dans les options (D14), sinon Outfit
-/// comme avant. Une police de l'ordinateur est ajoutée aux polices d'egui la première
+/// comme avant, à la taille qui donne les mêmes lettres que le rendu exact. Une police de l'ordinateur est ajoutée aux polices d'egui la première
 /// fois qu'on en a besoin (Outfit derrière elle pour les caractères qui lui manquent) ;
 /// en attendant, une image en Outfit.
 pub fn text_font(ctx: &egui::Context, style: &crate::model::TextStyle, size: f32) -> egui::FontId {
@@ -27,6 +27,8 @@ pub fn text_font(ctx: &egui::Context, style: &crate::model::TextStyle, size: f32
     use std::sync::Mutex;
 
     static ADDED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    // Même hauteur de lettres que le rendu exact.
+    let size = crate::fonts::egui_size(style, size);
     let fallback = theme::strong(size);
     let Some(family) = style.font.family() else {
         return fallback;
@@ -162,8 +164,10 @@ pub fn paint(painter: &Painter, view: View, ann: &Annotation) {
             size,
             boxed,
         } => {
+            let measure = crate::fonts::styled(&ann.text_style, &render::text_size);
+            let shown = ann.shown_text(text, *size, &measure);
             let text_color = if *boxed {
-                let (w, h) = crate::fonts::styled(&ann.text_style, &render::text_size)(text, *size);
+                let (w, h) = ann.text_block(text, *size, &measure);
                 let (px, py) = text_padding(*size);
                 let b = Bounds {
                     min: at.offset(-px, -py),
@@ -181,7 +185,7 @@ pub fn paint(painter: &Painter, view: View, ann: &Annotation) {
             painter.text(
                 view.to_screen(*at),
                 Align2::LEFT_TOP,
-                text,
+                &*shown,
                 text_font(painter.ctx(), &ann.text_style, size * s),
                 text_color,
             );

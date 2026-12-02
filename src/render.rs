@@ -34,6 +34,11 @@ static FONT: LazyLock<FontRef<'static>> = LazyLock::new(|| {
 /// Outfit, sous la forme commune aux polices de l'ordinateur ([`crate::fonts`]).
 static OUTFIT: LazyLock<FontArc> = LazyLock::new(|| FontArc::new(FONT.clone()));
 
+/// Outfit, pour les mesures faites hors du rendu ([`crate::fonts`]).
+pub(crate) fn outfit() -> &'static FontArc {
+    &OUTFIT
+}
+
 /// Police des tampons (icônes Lucide, réduites à celles de l'interface).
 static ICONS: LazyLock<FontRef<'static>> = LazyLock::new(|| {
     FontRef::try_from_slice(include_bytes!("../assets/fonts/Lucide.ttf"))
@@ -304,14 +309,21 @@ fn draw(
             text,
             size,
             boxed: false,
-        } => draw_text(pixmap, *at, text, *size, color, ts_text, ts),
+        } => {
+            let measure = crate::fonts::styled(ts_text, &text_size);
+            let shown = ann.shown_text(text, *size, &measure);
+            let block = ann.text_block(text, *size, &measure).0;
+            draw_text_block(pixmap, *at, &shown, *size, color, ts_text, Some(block), ts);
+        }
         Shape::Text {
             at,
             text,
             size,
             boxed: true,
         } => {
-            let (tw, th) = crate::fonts::styled(ts_text, &text_size)(text, *size);
+            let measure = crate::fonts::styled(ts_text, &text_size);
+            let shown = ann.shown_text(text, *size, &measure);
+            let (tw, th) = ann.text_block(text, *size, &measure);
             let (px, py) = text_padding(*size);
             let b = Bounds {
                 min: at.offset(-px, -py),
@@ -320,7 +332,16 @@ fn draw(
             if let Some(path) = rounded_rect(b, size * 0.3) {
                 pixmap.fill_path(&path, &paint(color), FillRule::Winding, ts, None);
             }
-            fill_text(pixmap, *at, text, *size, color.contrast(), ts_text, ts);
+            fill_text_block(
+                pixmap,
+                *at,
+                &shown,
+                *size,
+                color.contrast(),
+                ts_text,
+                Some(tw),
+                ts,
+            );
         }
         Shape::Bubble {
             at,
@@ -861,19 +882,22 @@ fn draw_shadow(pixmap: &mut Pixmap, ann: &Annotation, assets: Option<&Path>) {
     );
 }
 
-/// Texte avec un contour de la couleur contrastée : lisible sur n'importe quel fond.
+/// Texte avec un contour de la couleur contrastée (si le style le demande), dans un
+/// bloc de largeur `block` (alignement des lignes) ; `None` : la largeur du texte.
 /// Avec une lueur (`style.glow`), la lueur remplace ce contour.
-fn draw_text(
+#[allow(clippy::too_many_arguments)]
+fn draw_text_block(
     pixmap: &mut Pixmap,
     at: Pt,
     text: &str,
     size: f32,
     color: Rgba,
     style: &TextStyle,
+    block: Option<f32>,
     ts: Transform,
 ) {
-    if let Some(path) = styled_text_path(at, text, size, style) {
-        if style.glow.is_none() {
+    if let Some(path) = text_path_in(at, text, size, style, block) {
+        if style.glow.is_none() && style.has_outline() {
             let halo = color.contrast();
             pixmap.stroke_path(
                 &path,
@@ -896,7 +920,22 @@ fn fill_text(
     style: &TextStyle,
     ts: Transform,
 ) {
-    if let Some(path) = styled_text_path(at, text, size, style) {
+    fill_text_block(pixmap, at, text, size, color, style, None, ts);
+}
+
+/// [`fill_text`] dans un bloc de largeur `block` (voir [`draw_text_block`]).
+#[allow(clippy::too_many_arguments)]
+fn fill_text_block(
+    pixmap: &mut Pixmap,
+    at: Pt,
+    text: &str,
+    size: f32,
+    color: Rgba,
+    style: &TextStyle,
+    block: Option<f32>,
+    ts: Transform,
+) {
+    if let Some(path) = text_path_in(at, text, size, style, block) {
         paint_text(pixmap, &path, size, color, style, ts);
     }
 }
@@ -965,8 +1004,15 @@ fn push_outline(
 
 /// Contours des glyphes d'un texte, coin haut gauche en `at`, avec l'italique,
 /// l'alignement des lignes et le soulignement de `style` (le style par défaut donne
-/// le tracé d'origine).
-fn styled_text_path(at: Pt, text: &str, size: f32, style: &TextStyle) -> Option<tiny_skia::Path> {
+/// le tracé d'origine). Lignes alignées dans un bloc de largeur `block` (`None` :
+/// la ligne la plus large).
+fn text_path_in(
+    at: Pt,
+    text: &str,
+    size: f32,
+    style: &TextStyle,
+    block: Option<f32>,
+) -> Option<tiny_skia::Path> {
     // Police choisie (D14), sinon Outfit comme avant.
     let face = crate::fonts::face_of(style);
     let (base, italic) = match &face {
@@ -976,7 +1022,7 @@ fn styled_text_path(at: Pt, text: &str, size: f32, style: &TextStyle) -> Option<
     let font = base.as_scaled(PxScale::from(size));
     let (sx, sy) = (font.h_scale_factor(), font.v_scale_factor());
     let slant = if italic { ITALIC_SLANT } else { 0.0 };
-    let block = crate::fonts::measure(base, text, size).0;
+    let block = block.unwrap_or_else(|| crate::fonts::measure(base, text, size).0);
     let mut pb = PathBuilder::new();
     for (row, line) in text.split('\n').enumerate() {
         let baseline = at.y
@@ -2493,5 +2539,30 @@ mod tests {
                 "pouce jaune dessiné"
             );
         }
+    }
+
+    #[test]
+    fn text_outline_is_optional() {
+        let base = RgbaImage::from_pixel(160, 60, image::Rgba([40, 40, 40, 255]));
+        let text = |outline: Option<bool>| {
+            let mut a = Annotation::new(
+                Shape::Text {
+                    at: Pt::new(10.0, 10.0),
+                    text: "Snappy".into(),
+                    size: 30.0,
+                    boxed: false,
+                },
+                Rgba::rgb(220, 30, 30),
+                4.0,
+            );
+            a.text_style.outline = outline;
+            render(&base, &[a])
+        };
+        let whites = |img: &RgbaImage| img.pixels().filter(|p| p[1] > 200).count();
+        // Texte d'avant le réglage : contour clair autour du rouge.
+        assert!(whites(&text(None)) > 50);
+        assert_eq!(text(None), text(Some(true)));
+        // Sans contour : aucun pixel clair.
+        assert_eq!(whites(&text(Some(false))), 0);
     }
 }

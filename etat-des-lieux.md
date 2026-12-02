@@ -459,3 +459,10 @@ Tranchées par le propriétaire : D5, D6, D7, D27, D31, D36, D42, D43 (on garde 
 - **D31 · ⌘Z annule aussi les retouches d'image** (recadrage, rotation, miroir, redimensionnement…) : l'image et les annotations reviennent ensemble ; ⇧⌘Z refait. Le bouton « Annuler la dernière » de l'onglet Image reste, et ⌘Z peut le défaire.
 - **D36 · `snappy --export`** écrit le format de l'extension de la sortie (`.jpg`, `.webp`, `.bmp`, `.tif`, `.gif`, `.png`), qualité JPEG des réglages ; extension inconnue : PNG comme avant.
 - Non essayé sous Windows (compilé seulement) ; raccourcis Windows non essayés.
+
+## 16. Texte : largeur avec retour à la ligne, contour en option (29/11/2026)
+
+- **Les poignées d'un texte règlent sa largeur** (décision du propriétaire) : le texte passe à la ligne pour tenir dans le cadre, la taille de police ne change pas (elle se règle avec S / M / L, A− / A+ et « Options de dessin »). ⇧ + poignée agrandit la police comme avant. Un texte jamais étiré reste sur une ligne par ligne tapée, comme avant ; la largeur est enregistrée avec le texte (`text_width`) et suit les retouches de l'image.
+- **Contour du texte en option, désactivé pour les nouveaux textes** (décision du propriétaire) : bouton « Contour » dans les options du texte sans fond. Les textes enregistrés avant ce réglage gardent leur contour (le bouton l'enlève).
+- **Bug corrigé · le texte affiché pendant la saisie (et pendant un déplacement) était ~25 % plus gros que le résultat** : egui compte la taille en « em », le rendu en hauteur ascendante + descendante. Les deux donnent maintenant les mêmes lettres, donc les mêmes retours à la ligne.
+- Rappel : le champ qui passait à la ligne à chaque mot pendant la frappe (capture du 29/11) est l'ancienne version installée ; corrigé au § 14, pas encore installé.

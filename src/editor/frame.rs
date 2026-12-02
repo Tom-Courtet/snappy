@@ -97,10 +97,18 @@ impl Editor {
         let Some(from) = start.frame(render::text_size) else {
             return;
         };
+        // Texte : le cadre règle la largeur, le texte passe à la ligne et garde sa
+        // taille. ⇧ l'agrandit comme avant (taille de police, proportions gardées).
+        let wraps = matches!(start.shape, Shape::Text { .. }) && !shift;
         // ⇧ : proportions gardées pour toutes les formes.
-        let to = model::drag_frame(from, handle, p, shift || start.keeps_ratio());
+        let uniform = !wraps && (shift || start.keeps_ratio());
+        let to = model::drag_frame(from, handle, p, uniform);
         let mut ann = start;
-        ann.fit(from, to);
+        if wraps {
+            ann.set_text_width(to);
+        } else {
+            ann.fit(from, to);
+        }
         if let Some(slot) = self.doc.annotations.get_mut(index) {
             *slot = ann;
         }

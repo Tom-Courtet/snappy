@@ -229,6 +229,18 @@ pub fn measure(font: &FontArc, text: &str, size: f32) -> (f32, f32) {
     )
 }
 
+/// Taille egui équivalente à une taille Snappy. Snappy compte la taille de police
+/// en hauteur ascendante + descendante (ab_glyph), egui en « em » : sans
+/// conversion, le texte affiché pendant la saisie était ~25 % plus gros que le
+/// rendu.
+pub fn egui_size(style: &TextStyle, size: f32) -> f32 {
+    let face = face_of(style);
+    let font = face.as_ref().map_or(crate::render::outfit(), |f| &f.font);
+    let em = font.units_per_em().unwrap_or(1000.0);
+    let height = font.height_unscaled();
+    if height > 0.0 { size * em / height } else { size }
+}
+
 /// Mesure d'un texte dans la police de `style`, ou avec `text_size` (Outfit) quand il
 /// n'en a pas ou qu'elle manque sur cet ordinateur.
 pub fn styled<'a>(

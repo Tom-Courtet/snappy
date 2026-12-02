@@ -445,11 +445,24 @@ pub fn transform_annotation(ann: &mut Annotation, f: &impl Fn(Pt) -> Pt, factor:
     let mv = |p: &mut Pt| *p = f(*p);
     // Texte posé par son coin haut gauche : on déplace son centre.
     let measure = crate::fonts::styled(&ann.text_style, &render::text_size);
+    // Texte à largeur réglée : elle suit la taille, et le centre se calcule sur le
+    // bloc avec ses retours à la ligne.
+    let wrap = ann
+        .text_width
+        .filter(|_| matches!(ann.shape, Shape::Text { .. }));
+    ann.text_width = ann.text_width.map(|w| w * factor);
+    let block = |text: &str, size: f32, width: Option<f32>| match width {
+        Some(tw) => {
+            let (w, h) = measure(&crate::model::wrap_text(text, size, tw, &measure), size);
+            (w.max(tw), h)
+        }
+        _ => measure(text, size),
+    };
     let recentre = |at: &mut Pt, text: &str, size: &mut f32| {
-        let (w, h) = measure(text, *size);
+        let (w, h) = block(text, *size, wrap);
         let c = f(at.offset(w / 2.0, h / 2.0));
         *size *= factor;
-        let (w, h) = measure(text, *size);
+        let (w, h) = block(text, *size, wrap.map(|w| w * factor));
         *at = c.offset(-w / 2.0, -h / 2.0);
     };
     let handled = match &mut ann.shape {

@@ -286,6 +286,10 @@ impl Style {
             );
         ann.shadow = self.shadow && ann.can_have_shadow();
         self.apply_options(&mut ann);
+        // Nouveaux textes : sans contour, sauf s'il est demandé.
+        if ann.text_style.outline.is_none() {
+            ann.text_style.outline = Some(false);
+        }
         ann
     }
 
