@@ -141,7 +141,8 @@ fn menu_check(ui: &mut Ui, on: bool, text: &str, shortcut: &str) -> bool {
 
 /// Bouton d'icône de l'en-tête.
 fn header_button(ui: &mut Ui, icon: &str, tip: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(icon).size(theme::SIZE_ICON)).frame(false))
+    // Sans fond au repos, avec celui des boutons au survol.
+    ui.add(egui::Button::new(RichText::new(icon).size(theme::SIZE_ICON)).frame_when_inactive(false))
         .on_hover_text(tip)
 }
 
@@ -203,6 +204,13 @@ fn round_button(
 fn arrow_button(ui: &mut Ui, height: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(16.0, height), Sense::click());
     let color = if resp.hovered() {
+        // Même fond au survol que les autres boutons de la fenêtre.
+        let hovered = &ui.visuals().widgets.hovered;
+        ui.painter().rect_filled(
+            rect.shrink2(vec2(0.0, (height - 28.0).max(0.0) / 2.0)),
+            hovered.corner_radius,
+            hovered.weak_bg_fill,
+        );
         theme::TEXT
     } else {
         theme::TEXT_DIM
@@ -529,7 +537,7 @@ impl Workspace {
                     let new = ui
                         .add(
                             egui::Button::new(format!("{} Nouveau…", icons::ADD))
-                                .frame(false)
+                                .frame_when_inactive(false)
                                 .min_size(vec2(76.0, 28.0)),
                         )
                         .on_hover_text("Nouvel espace de travail (un sous-dossier des captures)");
@@ -1434,7 +1442,7 @@ impl Workspace {
         let Some(rgba) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) else {
             return;
         };
-        let result = history::save_capture(&self.current, &rgba);
+        let result = history::save_capture_in(&self.store, &self.current, &rgba);
         if let Some(path) = self.report(result) {
             self.refresh();
             self.select_only(path);
@@ -1445,6 +1453,21 @@ impl Workspace {
     // --- Actions ---------------------------------------------------------------------
 
     pub(super) fn apply(&mut self, action: Action) {
+        // Ce qui ouvre une autre application (dossier, visionneuse, courriel…) lui
+        // donne le focus : la fermeture automatique attend qu'on revienne.
+        if matches!(
+            action,
+            Action::OpenDefault(_)
+                | Action::Reveal(_)
+                | Action::OpenFolder(_)
+                | Action::Share(_)
+                | Action::Mail(_)
+                | Action::Print(_)
+                | Action::Document(_)
+                | Action::Settings
+        ) {
+            self.auto_close.hold();
+        }
         match action {
             Action::Open(p) => self.open(&p),
             Action::OpenDefault(p) => files::open_default(&p),

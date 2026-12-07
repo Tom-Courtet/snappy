@@ -75,7 +75,7 @@ fn window(store: Store, capture: Capture, options: Options) -> Result<()> {
 /// Comme `Mode::Screen` : historique (avec le contexte s'il y en a un),
 /// presse-papiers, éditeur.
 fn open_in_editor(store: Store, img: &RgbaImage, context: Option<CaptureContext>) -> Result<()> {
-    let path = history::save_capture(&store.captures_dir(), img)?;
+    let path = history::save_capture(&store, img)?;
     if let Some(context) = context
         && let Err(e) = history::save_context(&path, &context)
     {
@@ -101,7 +101,8 @@ mod tests {
     fn context_is_saved_next_to_the_capture_and_keeps_annotations() {
         let dir = tempfile::tempdir().unwrap();
         let img = RgbaImage::new(2, 2);
-        let path = history::save_capture(dir.path(), &img).unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let path = history::save_capture(&store, &img).unwrap();
         // Sans contexte : le .json n'en parle pas (format inchangé).
         history::save_doc(&path, &history::load_doc(&path)).unwrap();
         let json = std::fs::read_to_string(history::doc_path(&path)).unwrap();

@@ -1040,7 +1040,10 @@ mod tests {
         assert_eq!(CGImage::width(Some(&sck)), CGImage::width(Some(&cg)));
         assert_eq!(CGImage::height(Some(&sck)), CGImage::height(Some(&cg)));
         let img = to_srgb_rgba(&sck).unwrap();
-        assert!(img.pixels().any(|p| p[0] != img.get_pixel(0, 0)[0]), "image unie");
+        assert!(
+            img.pixels().any(|p| p[0] != img.get_pixel(0, 0)[0]),
+            "image unie"
+        );
         // Mêmes couleurs, à l'horloge et aux animations près.
         let old = to_srgb_rgba(&cg).unwrap();
         let close = img

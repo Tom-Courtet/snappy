@@ -488,24 +488,49 @@ impl Settings {
 
     fn save_section(&mut self, ui: &mut Ui) {
         section(ui, icons::SAVE, "Enregistrement", |ui| {
+            ui.label("Dossier des captures");
+            let captures = self.store.captures_dir();
+            path_box(ui, &captures);
+            hint(
+                ui,
+                if self.config.captures_dir.is_none() {
+                    "Les nouvelles captures et l'espace de travail (« Base »). \
+                     Par défaut : dans le dossier des données de Snappy."
+                } else {
+                    "Les nouvelles captures et l'espace de travail (« Base »). \
+                     Les captures déjà prises restent dans l'ancien dossier."
+                },
+            );
+            ui.horizontal(|ui| {
+                if ui.button(format!("{} Choisir…", icons::FOLDER)).clicked() {
+                    self.choose_captures_dir(&captures);
+                }
+                if ui
+                    .button(format!("{} Ouvrir", icons::OPEN))
+                    .on_hover_text(keys::REVEAL)
+                    .clicked()
+                {
+                    let _ = std::fs::create_dir_all(&captures);
+                    history::open_dir(&captures);
+                }
+                if self.config.captures_dir.is_some() && ui.button("Par défaut").clicked() {
+                    self.config.captures_dir = None;
+                    self.save();
+                }
+            });
+            ui.add_space(10.0);
             ui.label("Dossier des images enregistrées");
             let dir = self.store.save_dir(&self.config);
-            Frame::new()
-                .fill(theme::BG)
-                .stroke(Stroke::new(1.0, theme::BORDER))
-                .corner_radius(8)
-                .inner_margin(Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(
-                        egui::Label::new(RichText::new(dir.display().to_string()).monospace())
-                            .truncate(),
-                    )
-                    .on_hover_text(dir.display().to_string());
-                });
-            if self.config.save_dir.is_none() {
-                hint(ui, "Par défaut : le dossier Images, sous-dossier Snappy.");
-            }
+            path_box(ui, &dir);
+            hint(
+                ui,
+                if self.config.save_dir.is_none() {
+                    "Les copies annotées du bouton « Enregistrer ». \
+                     Par défaut : le dossier Images, sous-dossier Snappy."
+                } else {
+                    "Les copies annotées du bouton « Enregistrer »."
+                },
+            );
             ui.horizontal(|ui| {
                 if ui.button(format!("{} Choisir…", icons::FOLDER)).clicked() {
                     self.choose_dir(&dir);
@@ -523,6 +548,21 @@ impl Settings {
                 }
             });
         });
+    }
+
+    fn choose_captures_dir(&mut self, current: &Path) {
+        let mut dialog = rfd::FileDialog::new().set_title("Dossier des captures");
+        if current.is_dir() {
+            dialog = dialog.set_directory(current);
+        }
+        if let Some(dir) = dialog.pick_folder() {
+            // Le dossier par défaut choisi à la main : on garde « par défaut ».
+            let chosen = (dir != self.store.default_captures_dir()).then_some(dir);
+            if self.config.captures_dir != chosen {
+                self.config.captures_dir = chosen;
+                self.save();
+            }
+        }
     }
 
     fn choose_dir(&mut self, current: &Path) {
@@ -581,6 +621,15 @@ impl Settings {
                     history::open_dir(self.store.root());
                 }
                 if ui
+                    .button(format!("{} Captures", icons::FOLDER))
+                    .on_hover_text(self.store.captures_dir().display().to_string())
+                    .clicked()
+                {
+                    let dir = self.store.captures_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    history::open_dir(&dir);
+                }
+                if ui
                     .button(format!("{} Images enregistrées", icons::FOLDER))
                     .clicked()
                 {
@@ -589,7 +638,7 @@ impl Settings {
             });
             hint(
                 ui,
-                "Le dossier des données contient les réglages et l'historique des captures.",
+                "Le dossier des données contient les réglages, et les captures si aucun autre dossier n'est choisi (onglet Capture, « Enregistrement »).",
             );
         });
     }
@@ -677,7 +726,8 @@ impl Settings {
                     .selected_text(names[current])
                     .show_ui(ui, |ui| {
                         for (i, name) in names.iter().enumerate() {
-                            ui.selectable_value(&mut choice, i, *name);
+                            let on = choice == i;
+                            ui.selectable_value(&mut choice, i, picked(name, on));
                         }
                     });
                 if choice != current {
@@ -773,7 +823,7 @@ impl Settings {
                 ui,
                 match self.config.clipboard {
                     ClipboardContent::Snappy => {
-                        "L'image après « Copier », l'écran entier et la zone précédente."
+                        "L'image après « Copier », « Enregistrer », l'écran entier et la zone précédente."
                     }
                     ClipboardContent::ImageAndPath => {
                         "Les éditeurs d'images collent l'image, le Finder colle le fichier."
@@ -1132,8 +1182,9 @@ impl Settings {
             for tab in Tab::ALL {
                 let selected = self.tab == tab;
                 let text = RichText::new(tab.label()).size(theme::SIZE_M);
+                // Fond lime de l'onglet actif : texte noir pour rester lisible.
                 let text = if selected {
-                    text.color(theme::ACCENT_2).strong()
+                    text.color(theme::ON_ACCENT_2).strong()
                 } else {
                     text
                 };
@@ -1346,13 +1397,40 @@ fn combo<T: Copy + PartialEq>(
         .selected_text(label(*value))
         .show_ui(ui, |ui| {
             for &option in all {
-                ui.selectable_value(value, option, label(option));
+                let on = *value == option;
+                ui.selectable_value(value, option, picked(label(option), on));
             }
         });
     *value != before
 }
 
+/// Texte d'un choix de liste : noir sur le fond lime de l'élément choisi.
+fn picked(text: &str, selected: bool) -> RichText {
+    let text = RichText::new(text);
+    if selected {
+        text.color(theme::ON_ACCENT_2)
+    } else {
+        text
+    }
+}
+
 /// Texte d'aide, discret.
+/// Chemin d'un dossier, sur une ligne (tronqué, complet au survol).
+fn path_box(ui: &mut Ui, dir: &Path) {
+    Frame::new()
+        .fill(theme::BG)
+        .stroke(Stroke::new(1.0, theme::BORDER))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(RichText::new(dir.display().to_string()).monospace()).truncate(),
+            )
+            .on_hover_text(dir.display().to_string());
+        });
+}
+
 fn hint(ui: &mut Ui, text: &str) {
     ui.label(
         RichText::new(text)

@@ -466,3 +466,159 @@ Tranchées par le propriétaire : D5, D6, D7, D27, D31, D36, D42, D43 (on garde 
 - **Contour du texte en option, désactivé pour les nouveaux textes** (décision du propriétaire) : bouton « Contour » dans les options du texte sans fond. Les textes enregistrés avant ce réglage gardent leur contour (le bouton l'enlève).
 - **Bug corrigé · le texte affiché pendant la saisie (et pendant un déplacement) était ~25 % plus gros que le résultat** : egui compte la taille en « em », le rendu en hauteur ascendante + descendante. Les deux donnent maintenant les mêmes lettres, donc les mêmes retours à la ligne.
 - Rappel : le champ qui passait à la ligne à chaque mot pendant la frappe (capture du 29/11) est l'ancienne version installée ; corrigé au § 14, pas encore installé.
+
+## 17. Cotes : texte et réglages par partie (02/12/2026)
+
+Demandes du propriétaire, choix tranchés par lui (D44, D45).
+
+- **D44 · Cote avec texte** : nouvelle vignette dans la barre de la flèche (une cote avec un T entre les pointes). La cote posée, on tape tout de suite son texte (Entrée valide, ⇧Entrée va à la ligne, Échap laisse la cote sans texte). Le texte est **centré sur le trait et orienté comme la cote**, jamais à l'envers (une cote verticale se lit de bas en haut). **Le trait s'interrompt sous le texte**, sans fond ajouté.
+  - Une poignée au centre du texte le déplace. Sa place est enregistrée par rapport à la cote (`along` de 0 à 1 le long, `across` en pixels de part et d'autre), donc il suit quand on déplace la cote, qu'on en étire un bout ou qu'on retouche l'image (rotation, miroir, redimensionnement). Écarté du trait, le trait redevient entier.
+  - Pour modifier le texte : double-clic sur la cote, ou « Modifier le texte… » dans « Options de dessin ».
+  - Police, gras, italique, souligné, alignement, contour et lueur : options du texte affichées dans la barre quand la vignette est choisie, comme pour un texte.
+  - Choisir cette vignette sur une cote sélectionnée lui ajoute un texte (saisie ouverte). Une autre vignette retire le texte (⌘Z le rend).
+  - La « Cote par l'extérieur » n'a pas de vignette avec texte ; le dessin sait déjà le faire si tu la veux.
+- **D45 · Réglages par partie** dans « Options de dessin » (le carré orange) d'une cote, en trois sections :
+  - **Flèche** : couleur, opacité, épaisseur et type de trait (la barre d'outils règle toujours la flèche) ;
+  - **Lignes de rappel** : couleur, épaisseur, type de trait (plein, pointillé, tiret-point) ;
+  - **Texte** : couleur et taille, plus la police et le reste dans les options du texte.
+  - Une partie non réglée **suit la flèche**, ce qui donne le dessin d'avant (rappels fins et pleins de la couleur de la flèche). « Comme la flèche » et « Par défaut » la ramènent là.
+- Format : champs ajoutés `dimension_label` et `extension_style`, écrits seulement s'ils servent. Les cotes existantes se relisent et se dessinent à l'identique.
+- Vérifié : tests (modèle, rendu, retouches) et un export en ligne de commande avec des cotes horizontale, verticale, en biais et par l'extérieur. **Pas essayé à la souris dans l'éditeur** : saisie à la création, poignée du texte, double-clic, sections d'« Options de dessin ». Non essayé sous Windows.
+- **Vignettes d'options (après essai, 02/12/2026)** : jugées trop petites, avec des pointes de flèche trop grosses. Les vignettes d'options passent de 34 × 24 à 44 × 30 points, pour tous les outils. Les vignettes de la flèche sont dessinées trois fois plus grandes avec un trait 25 % plus fin, puis réduites. La pointe minimale de 12 pixels ne domine plus, et les pointes sont à l'échelle de la flèche. Le « T » de la cote avec texte est plus gros. Le dessin des flèches sur l'image ne change pas.
+
+## 18. Retours d'utilisateurs (02/12/2026, soir)
+
+Tickets transmis par le propriétaire. Choix tranchés par lui : fond transparent (D46), flèches comme l'outil Capture de Windows (D47), poignée de rotation et champ en degrés (D49), angle du texte de cote par rapport à l'image (D50).
+
+- **Onglets des réglages illisibles** : l'onglet actif avait un texte lime sur un fond lime. Le texte de l'onglet actif est maintenant **noir**. Même chose pour l'élément choisi des listes déroulantes des réglages, qui était blanc sur lime.
+- **D46 · Image collée qui dépasse** : à la fin du déplacement ou du redimensionnement d'une **image insérée** (collée, glissée, tampon image) qui sort de la capture, la capture s'agrandit juste assez pour la contenir, avec un **fond transparent**. Pour mettre deux images côte à côte.
+  - Ce sont des retouches « Zone de travail » ordinaires (non destructives). Un seul ⌘Z annule à la fois le déplacement et l'agrandissement.
+  - Une image insérée en partie dehors (glissée près du bord) agrandit aussi la capture.
+  - Les autres annotations ne changent pas : elles sont toujours coupées au bord.
+- **D47 · Flèches pendant la sélection de zone** : sans sélection, ou pendant un tracé à la souris, les flèches déplacent le **curseur d'un pixel de l'écran** (Maj : 10). Le vrai curseur suit.
+  - **Espace** ou **Entrée** fixe le premier coin, puis les flèches tirent le second.
+  - Ensuite, **Espace** fixe le second coin et **Entrée** le fixe et copie. Échap abandonne le tracé.
+  - Une zone déjà tracée se décale toujours aux flèches, comme avant. Ça marche aussi avec la pipette.
+- **D48 · Échap pendant la sélection de zone** : la touche était déjà gérée, mais Windows peut refuser le clavier à la surcouche (processus lancé en arrière-plan). Deux corrections :
+  - la surcouche prend le premier plan en se rattachant un instant au fil de la fenêtre active ;
+  - si elle n'a quand même pas le clavier, Échap est lue directement, avec un contrôle toutes les 50 ms.
+  - Rien ne change sous macOS. **Non essayé sous Windows.**
+- **Pré-réglages et épaisseur** : l'épaisseur réglée au curseur des options de dessin (et la taille du texte) n'était pas dans le style, et un pré-réglage revenait donc à S / M / L.
+  - Le style garde une **épaisseur libre** et une **taille de texte libre** (`custom_stroke`, `custom_text`, en points), que les pré-réglages enregistrent.
+  - Sélectionner une forme reprend sa taille : la lettre S / M / L qui correspond, sinon la valeur libre, et aucune lettre n'est alors mise en avant. **Différence avec avant** : la forme suivante est dessinée à cette taille.
+  - Cliquer S / M / L (ou 1 / 2 / 3) oublie la valeur libre.
+- **D49 · Rotation du texte** : une **poignée ronde** au-dessus du texte sélectionné le fait tourner autour de son centre (Maj : par pas de 15°). Un champ « Rotation » en degrés est dans « Options de dessin », avec « Droit » pour revenir à 0°.
+  - Un texte tourné n'a plus de poignées pour l'étirer (il tourne, se déplace, se modifie).
+  - Pendant la saisie, le texte s'affiche droit.
+  - Un quart de tour ou un miroir de l'image tourne aussi le texte déjà tourné. Un texte droit reste droit, comme avant.
+- **D50 · Cotes : chaque élément à part** : une cote sélectionnée a **un carré par élément**, à côté de lui : la double flèche, chaque ligne de rappel, le texte. Le nom de l'élément s'affiche au survol. Chaque carré ouvre ses propres options :
+  - **Flèche** : comme avant (couleur, opacité, épaisseur, trait, vignettes) ;
+  - **Ligne de rappel 1** et **Ligne de rappel 2**, **chacune à part** : couleur, épaisseur, type de trait. Régler l'une ne touche plus l'autre ;
+  - **Texte** : couleur, taille, **rotation**, saisie, police.
+  - Le texte de cote tourne aussi par sa poignée ronde. Son angle est **par rapport à l'image** : tourner la cote ne le change plus. « Le long de la cote » le ramène au comportement d'avant. Le trait se coupe sur l'étendue réelle du texte tourné.
+  - Un **pré-réglage enregistre le tout** : épaisseurs, réglages des deux rappels, couleur et angle du texte. Une nouvelle cote les reprend.
+  - Ce qui est remplacé : la fenêtre unique en trois sections (D45). Changer la couleur de plusieurs formes à la fois ne touche pas aux réglages des parties.
+- Format : champs ajoutés, écrits seulement s'ils servent : `rotation` (annotation), `extension_end`, `angle` (texte de cote), et dans le style `custom_stroke`, `custom_text`, `dim_extensions`, `dim_label_color`, `dim_label_angle`. Les fichiers existants se relisent à l'identique.
+- Vérifié :
+  - tests (360) ;
+  - un export en ligne de commande avec un texte de cote tourné, deux rappels différents et deux textes tournés.
+- **Pas essayé** :
+  - à la souris : poignée de rotation, carrés des cotes, image collée déplacée hors du cadre, flèches et Espace pendant la sélection de zone ;
+  - sous Windows (Échap, premier plan, curseur aux flèches).
+- **Saisie du texte d'une cote (après essai, 02/12/2026)** : pendant la saisie, le trait passait sous le texte tapé et le rendait difficile à lire. Le trait s'écarte maintenant **pendant la saisie**, à la largeur du texte tapé (un peu de place dès la première lettre). Le rendu est refait à chaque lettre. Un texte de cote transparent n'est pas dessiné du tout, contour compris.
+
+## 19. Barre d'options, accolade, formes à plusieurs parties (02/12/2026, nuit)
+
+Demandes du propriétaire après essai. Choix tranchés par lui : toutes les formes composées, avec tous les réglages possibles par partie (D51).
+
+- **Barre d'options par-dessus l'image** : quand une sélection ou des options longues font passer la barre à la ligne, les lignes en plus **glissent par-dessus l'image** en 0,15 s, au lieu de la décaler.
+  - Une seule ligne est réservée : la plus haute ligne seule vue jusque-là. L'image ne bouge donc plus au fil des outils et des sélections.
+  - Un liseré sépare les lignes en plus de l'image. L'image reste cliquable sous la zone vide.
+  - L'animation ne coûte rien hors du glissement (pas de rendu en continu).
+- **Accolade pendant le tracé** : l'aperçu montrait un rectangle. Il montre maintenant l'accolade elle-même, avec ses courbes découpées en petits segments.
+- **D51 · Formes à plusieurs parties** : comme pour les cotes (D50), une forme composée sélectionnée a **un carré par partie**, avec le nom de la partie au survol :
+  - **Bulle** : cadre, pointe, texte ;
+  - **Pastille numérotée** : disque, pointe (ou lien, ou épingle), numéro ;
+  - **Loupe** : lentille, repère sur la zone grossie, liaison ;
+  - **Rectangle, ellipse, polygone** : contour, remplissage ;
+  - **Texte sur fond** : fond, texte ;
+  - **Tampon texte** : cadre, texte, fond.
+- Réglages de chaque partie :
+  - toutes : **couleur** (avec un bouton pour revenir au défaut : « Comme la forme », « Automatique » ou « Par défaut ») et **opacité** ;
+  - pointe d'une bulle : **largeur** ;
+  - pointe d'une pastille : **forme** (pointe, lien, flèche, épingle), puis **largeur** ou **épaisseur et type de trait** ;
+  - numéro : **taille** ;
+  - textes : **taille**, plus police, gras et alignement ;
+  - remplissage : **niveau** (intérieur ou extérieur) ;
+  - repère et liaison d'une loupe : **épaisseur et type de trait**.
+- Le carré de la forme garde ses options habituelles, plus ce que la forme n'avait pas :
+  - **arrondi** du cadre d'une bulle, du fond d'un texte, d'un tampon texte ;
+  - **épaisseur et trait** du cadre d'un tampon texte ;
+  - **trait** de la lentille.
+- Les tailles des parties suivent les retouches de l'image (redimensionnement).
+- Les **pré-réglages enregistrent les parties**, outil par outil. Une nouvelle forme reprend les parties de la dernière forme de son outil sélectionnée, comme pour la couleur.
+- Format : champ `pieces` de l'annotation (parties `body`, `pointer`, `text`, `fill`, `source`, `link`), écrit seulement s'il sert. Une partie revenue à ses défauts disparaît. `PartStyle` gagne `opacity`, `size` et `radius`. Les fichiers existants se relisent et se dessinent à l'identique.
+- Vérifié : tests (362, dont le rendu des parties et l'aperçu de l'accolade) et un export avec les six formes réglées partie par partie.
+- **Pas essayé à la souris** : carrés et fenêtres des parties, glissement de la barre d'options, aperçu de l'accolade. Non essayé sous Windows.
+
+## 20. Retours après essai sous Windows (03/12/2026)
+
+- **Flèches pendant la sélection de zone** : sous Windows, chaque flèche partait en diagonale ou de deux pixels. Le curseur système déplacé revient comme un mouvement de souris, décalé d'un pixel, qui remplaçait le curseur clavier. Un mouvement à moins de 2 points du curseur clavier est maintenant pris pour cet écho et ignoré ; un vrai mouvement de souris reprend la main comme avant.
+- **Volet d'options qui glisse vide** : la zone flottante d'egui garde la taille de l'image précédente, donc le contenu restait coupé à une ligne pendant que le liseré descendait (sur Mac aussi, quelle que soit la place de la barre d'outils). Le contenu est maintenant posé dans une sous-zone découpée à la hauteur montrée, sans zone de défilement.
+- **Fenêtre « Options de dessin » déplaçable** : on la glisse par un endroit libre (curseur main). Elle garde ce décalage par rapport à son carré tant qu'elle reste ouverte sur la même partie ; une autre forme ou partie la remet à côté du carré.
+- **Grandes barres sous Windows** : ×1,1 au lieu de ×1,3 (décision de l'utilisateur). Mac et « Compactes » inchangés.
+- **Survol dans la fenêtre principale** : loupe, roue, agrandir, fermer, dossier et « Nouveau… » prennent le fond des boutons au survol ; les petites flèches de menu aussi.
+- Vérifié : tests (362), clippy. **Pas essayé à la souris** ni sous Windows.
+
+## 21. Bulles et pastilles : taille, contour, lien (03/12/2026)
+
+- **Taille selon le texte, ou à la main** (champ `box_size`, absent tant qu'on ne l'a pas réglée) :
+  - bulle : le cadre suit le texte, comme avant. Une poignée de taille (coin bas droit du cadre) ou les champs largeur × hauteur l'agrandissent autour du texte, jamais plus petit que lui. « Auto » revient à la taille du texte ;
+  - pastille : **changement demandé** : sans taille choisie, le disque grandit pour tenir son numéro (long numéro, lettres, chiffres romains, ou numéro agrandi dans ses options) au lieu de réduire le numéro. Un chiffre ou deux : même disque qu'avant. Une poignée (bas gauche du disque) ou le champ « diamètre » fixent la taille ; le numéro se réduit alors pour tenir, sauf taille de numéro choisie.
+- **Contour à part du remplissage** : nouvelle partie « Contour » (carré en haut de la bulle, en haut à gauche de la pastille) avec couleur, opacité, épaisseur (0 : aucun) et type de trait.
+  - Bulle : aucun contour par défaut. Le contour entoure le cadre et sa pointe d'un seul trait, tout à l'extérieur.
+  - Pastille : c'est le liseré contrasté d'avant, désormais réglable ou retirable.
+  - Le carré de la forme gagne « Remplissage » (opacité du fond seul, 0 % : vide). Sans réglage, la pointe d'une bulle suit le fond et ne se voit pas à travers un fond translucide.
+- **Lien d'une bulle** : la pointe peut devenir un lien terminé par un point ou une flèche, comme pour les pastilles (champ `bubble_tail`). Il part du bord du cadre, avec sa couleur, son épaisseur et son trait. Le style retient ce choix pour les bulles suivantes.
+- Les tailles choisies suivent le redimensionnement de l'image. Les fichiers existants se relisent et se dessinent à l'identique, sauf les pastilles à long numéro (disque agrandi au lieu du numéro réduit).
+- Vérifié : tests (365, dont le rendu du contour, du fond vide, de la flèche et des tailles) et un export de huit bulles et pastilles. **Pas essayé à la souris** : poignées de taille, fenêtres d'options. Non essayé sous Windows.
+
+## 22. Dossier des captures, fermeture de l'espace de travail, barre d'outils (03/12/2026)
+
+- **Dossier des captures** : nouveau réglage « Dossier des captures » (onglet Capture, section Enregistrement, champ `captures_dir`).
+  - Le réglage qui existait, « Dossier des images enregistrées », ne concerne que les copies annotées du bouton « Enregistrer ». Les captures d'origine allaient toujours dans `captures/` du dossier des données, d'où la surprise sous Windows (`AppData\Roaming\Snappy\data\captures`).
+  - Vide (défaut) : rien ne change. Choisi : les nouvelles captures y vont et l'espace de travail (« Base ») affiche ce dossier, même ouvert, sans relance. Les captures déjà prises restent dans l'ancien dossier.
+  - Le nom des captures suit toujours le réglage « Nom du fichier », y compris dans un dossier choisi et dans les sous-espaces (collage, fusion : ils prenaient le nom par date).
+  - Les annotations (`.json`) et les vignettes (`.thumbnails`) se rangent à côté des images, et chaque sous-dossier devient un espace de travail.
+  - Un bouton « Captures » rejoint « Dossier des données » et « Images enregistrées » (onglet Général).
+- **Espace de travail qui se fermait seul** : la fermeture automatique (3 s après la perte du focus) se déclenchait quand « Ouvrir le dossier » donnait le focus à l'Explorateur ou au Finder. Après une action qui ouvre une autre application (dossier, Afficher dans le dossier, ouvrir avec l'application par défaut, partage, courriel, impression, documents, réglages), la fenêtre attend qu'on y revienne avant de recompter.
+- **Barre d'outils en colonne sous le volet d'options** : quand le volet d'options déborde sur plusieurs lignes, les outils à gauche ou à droite descendent avec lui au lieu d'être recouverts. Le nombre de colonnes ne bouge pas pendant le glissement.
+- **Vignettes de style illisibles** : avec une largeur de trait choisie à la main, la forme remplissait la vignette (Mac compris). **Décision de l'utilisateur : les vignettes restent en M, pas plus.** Trait, texte et tampon y sont bornés à la taille M (S reste plus fin) ; le dessin garde la taille choisie. Sur un écran 1× (Windows à 100 %), les vignettes sont aussi dessinées à 2× puis réduites, pour garder les proportions du Mac.
+- Les icônes elles-mêmes sont déjà intégrées à l'exécutable (police Lucide) et restent nettes à 1× : des images SVG n'auraient rien changé aux vignettes.
+- Vérifié : tests (369), clippy. **Pas essayé à la souris** ni sous Windows.
+
+## 23. Zone ajustée, outil Cote, texte sur les flèches, presse-papiers, flèches du clavier (07/12/2026)
+
+- **Zone toujours ajustée** (demande de l'utilisateur : « ça doit tout le temps fit ») : toute annotation qui dépasse de l'image l'agrandit (fond transparent), et la zone rétrécit quand on la supprime ou la ramène. Sert à poser un titre (rectangle + texte) au-dessus de la capture.
+  - Toutes les formes comptent, sauf les effets (flou, pixellisation, surligneur, projecteur, loupe). Une forme dont seul le trait déborde (dessinée contre le bord) ne compte pas.
+  - Nouvelle retouche `Fit { left, top, right, bottom }` (dernière de la liste `edits`), recalculée après chaque modification, jamais pendant un glissement, une saisie ou un polygone. Remplace l'agrandissement d'avant, qui ne visait que les images collées et ne rétrécissait jamais.
+  - Seulement après une modification : une capture ouverte reste telle qu'enregistrée. Les anciens agrandissements (retouches « Zone de travail ») restent tels quels. ⌘Z annule ensemble la modification et l'ajustement.
+- **Outil « Cote »** (touche D, icône dessinée) : cote, cote avec texte, cote par l'extérieur, cote par l'extérieur avec texte. L'outil Flèche garde flèche simple, double, grosse et connecteur.
+  - Style : champ `dimension` pour l'outil Cote ; `arrow` pour l'outil Flèche (une cote retenue d'avant y devient une flèche simple).
+  - Les cotes existantes s'ouvrent avec l'outil Cote (options, préréglages).
+- **Texte sur les flèches** : la cote par l'extérieur accepte un texte, et l'outil Flèche a un bouton « Texte » (police, contour… comme les cotes).
+  - Texte sur le trait d'une flèche droite : le trait s'interrompt dessous ; à côté, courbée ou grosse flèche : la flèche telle quelle.
+  - Poignées : déplacer le texte, le tourner ; carré d'options du texte ; double-clic pour le modifier. Même champ `dimension_label`.
+- **« Enregistrer » copie aussi l'image** après la sélection de zone (réglage du presse-papiers « Comme Snappy » ; les autres réglages restent maîtres).
+  - Bouton « Copier » : renommé « Copier et supprimer » (décision de l'utilisateur), même comportement. La barre est comptée plus large (540 points) pour rester dans l'écran.
+- **Poignée de rotation** (textes, texte des flèches et des cotes) : bleue, plus grande, avec une flèche circulaire. Les autres poignées restent vertes.
+- **⌘C / Ctrl+C sur une forme sélectionnée** : la forme est copiée, à coller par ⌘V / Ctrl+V dans Snappy, et mise en image dans le presse-papiers pour les autres applications. Sans sélection, ⌘C copie l'image entière comme avant. Sous Windows, Ctrl+V sans rien dans le presse-papiers ne donnait aucun évènement : l'image de la forme y remédie.
+- **Flèches du clavier** : la sélection bouge d'un pixel (⇧ : dix). Une suite d'appuis s'annule d'un seul ⌘Z.
+- Vérifié : tests (372), clippy, un export (flèches avec texte, cote par l'extérieur avec texte, zone agrandie par `Fit`). **Pas essayé à la souris** ni sous Windows.
+
+## 24. Redimensionner un texte agrandit le texte (07/12/2026)
+
+- **Changement demandé par l'utilisateur** : tirer le cadre d'un texte agrandit ou rétrécit le texte (taille de police, proportions gardées). Avant (§16), le cadre réglait la largeur avec retour à la ligne.
+- ⇧ + glisser garde l'ancien comportement : seule la largeur change, le texte passe à la ligne et garde sa taille.
+- Un texte à largeur réglée garde ses retours à la ligne : la largeur suit la taille.
+- Vérifié : tests (373). **Pas essayé à la souris.**

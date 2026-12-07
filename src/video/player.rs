@@ -408,11 +408,11 @@ impl Player {
 
     fn export_image(&mut self, ctx: &egui::Context) {
         let src = self.path.clone();
-        let captures = self.store.captures_dir();
+        let store = self.store.clone();
         let at = self.pos.min((self.duration() - self.frame_step()).max(0.0));
         self.start_job(ctx, "Export de l'image", JobKind::Image, move |_| {
             let image = Frames::open(&src, 0, true)?.at(at)?;
-            history::save_capture(&captures, &image)
+            history::save_capture(&store, &image)
         });
     }
 

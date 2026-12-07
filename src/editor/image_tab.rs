@@ -571,6 +571,86 @@ impl Editor {
         self.say(format!("{} Retouche annulée", icons::UNDO));
     }
 
+    /// Zone toujours ajustée : les annotations qui dépassent de l'image (sauf les
+    /// effets, qui ont besoin de la capture dessous) l'agrandissent, avec un fond
+    /// transparent ; quand on les supprime ou qu'on les ramène, elle rétrécit. Une
+    /// seule retouche [`ImageEdit::Fit`], en dernier, recalculée ici.
+    pub(super) fn fit_canvas(&mut self) {
+        // Pas pendant un glissement, une saisie, un polygone ou une retouche en
+        // cours : les coordonnées bougeraient sous la souris ou le texte.
+        if self.drag.is_some()
+            || self.text.is_some()
+            || self.poly.is_some()
+            || !matches!(self.image.mode, Mode::None)
+        {
+            return;
+        }
+        let current = match self.doc.edits.last() {
+            Some(&ImageEdit::Fit {
+                left,
+                top,
+                right,
+                bottom,
+            }) => [left, top, right, bottom],
+            _ => [0; 4],
+        };
+        let (w, h) = self.base.dimensions();
+        let inner = (
+            w.saturating_sub(current[0] + current[2]),
+            h.saturating_sub(current[1] + current[3]),
+        );
+        let (l, t) = (current[0] as f32, current[1] as f32);
+        let anns: Vec<_> = self
+            .doc
+            .annotations
+            .iter()
+            .map(|a| {
+                let mut a = a.clone();
+                a.translate(-l, -t);
+                a
+            })
+            .collect();
+        let wanted = fit_margins(inner, &anns);
+        if wanted == current {
+            return;
+        }
+        // L'image sans l'ancienne marge (rien que du transparent ajouté), puis la
+        // nouvelle.
+        let plain = image::imageops::crop_imm(&self.base, current[0], current[1], inner.0, inner.1)
+            .to_image();
+        let [left, top, right, bottom] = wanted;
+        let dx = left as f32 - l;
+        let dy = top as f32 - t;
+        for a in &mut self.doc.annotations {
+            a.translate(dx, dy);
+        }
+        if current != [0; 4] {
+            self.doc.edits.pop();
+        }
+        let edit = ImageEdit::Fit {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        self.base = if wanted == [0; 4] {
+            plain
+        } else {
+            let base = edit.apply(&plain);
+            self.doc.edits.push(edit);
+            base
+        };
+        let (w, h) = self.base.dimensions();
+        self.image.resize.width = w;
+        self.image.resize.height = h;
+        self.image.resize.max_side = w.max(h);
+        self.image.canvas.w = w;
+        self.image.canvas.h = h;
+        self.image.thumb = None;
+        self.changed();
+        self.say(format!("{} Zone : {w} × {h} px", icons::OK));
+    }
+
     pub(super) fn after_edit(&mut self) {
         self.image.mode = Mode::None;
         self.image.thumb = None;
@@ -1287,5 +1367,91 @@ mod tests {
         ] {
             assert_eq!(BgPick::from(bg).get(), bg);
         }
+    }
+}
+
+/// Marges (gauche, haut, droite, bas) qu'il faut ajouter à une image `size` pour
+/// contenir les annotations qui en dépassent. Une forme dont seul le trait déborde
+/// (dessinée contre le bord) ne compte pas ; une forme qui dépasse compte avec son
+/// trait et son ombre. Les effets (flou, pixellisation, surligneur, projecteur,
+/// loupe) ne comptent jamais.
+pub(super) fn fit_margins(size: (u32, u32), annotations: &[crate::model::Annotation]) -> [u32; 4] {
+    use crate::model::Shape;
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let outside = annotations
+        .iter()
+        .filter(|a| {
+            !matches!(
+                a.shape,
+                Shape::Blur { .. }
+                    | Shape::Pixelate { .. }
+                    | Shape::Highlight { .. }
+                    | Shape::Spotlight { .. }
+                    | Shape::Magnifier { .. }
+            )
+        })
+        .filter_map(|a| {
+            let b = a.bounds(crate::render::text_size);
+            let slack = 0.5;
+            let inside = b.min.x >= -slack
+                && b.min.y >= -slack
+                && b.max.x <= w + slack
+                && b.max.y <= h + slack;
+            (!inside).then(|| b.expand(a.width / 2.0 + if a.shadow { 12.0 } else { 1.0 }))
+        })
+        .reduce(Bounds::union);
+    let Some(b) = outside else {
+        return [0; 4];
+    };
+    let out = |v: f32| v.ceil().max(0.0) as u32;
+    [out(-b.min.x), out(-b.min.y), out(b.max.x - w), out(b.max.y - h)]
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::fit_margins;
+    use crate::model::{Annotation, Pt, Rgba, Shape};
+
+    fn rect(a: (f32, f32), b: (f32, f32), width: f32) -> Annotation {
+        Annotation::new(
+            Shape::Rect {
+                a: Pt::new(a.0, a.1),
+                b: Pt::new(b.0, b.1),
+                radius: 0.0,
+            },
+            Rgba(255, 0, 0, 255),
+            width,
+        )
+    }
+
+    #[test]
+    fn the_canvas_fits_what_sticks_out() {
+        let size = (100, 50);
+        // Rien ne dépasse, ou seul le trait déborde (rectangle contre le bord).
+        assert_eq!(fit_margins(size, &[]), [0; 4]);
+        assert_eq!(
+            fit_margins(size, &[rect((0.0, 0.0), (100.0, 50.0), 6.0)]),
+            [0; 4]
+        );
+        // Titre au-dessus de la capture : marge en haut, trait compris.
+        assert_eq!(
+            fit_margins(size, &[rect((10.0, -30.0), (90.0, -5.0), 4.0)]),
+            [0, 33, 0, 0]
+        );
+        // À droite et en bas.
+        assert_eq!(
+            fit_margins(size, &[rect((80.0, 40.0), (130.0, 70.0), 2.0)]),
+            [0, 0, 32, 22]
+        );
+        // Les effets ne comptent pas.
+        let blur = Annotation::new(
+            Shape::Blur {
+                a: Pt::new(-40.0, -40.0),
+                b: Pt::new(10.0, 10.0),
+            },
+            Rgba(0, 0, 0, 255),
+            1.0,
+        );
+        assert_eq!(fit_margins(size, &[blur]), [0; 4]);
     }
 }

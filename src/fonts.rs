@@ -238,7 +238,11 @@ pub fn egui_size(style: &TextStyle, size: f32) -> f32 {
     let font = face.as_ref().map_or(crate::render::outfit(), |f| &f.font);
     let em = font.units_per_em().unwrap_or(1000.0);
     let height = font.height_unscaled();
-    if height > 0.0 { size * em / height } else { size }
+    if height > 0.0 {
+        size * em / height
+    } else {
+        size
+    }
 }
 
 /// Mesure d'un texte dans la police de `style`, ou avec `text_size` (Outfit) quand il
@@ -325,7 +329,10 @@ mod tests {
         let outfit = text(FontName::default());
         let mono = text(FontName::new(family));
         let w = |a: &Annotation| a.bounds(crate::render::text_size).width();
-        assert!(w(&mono) > w(&outfit) * 1.3, "« iiiii » plus large en chasse fixe");
+        assert!(
+            w(&mono) > w(&outfit) * 1.3,
+            "« iiiii » plus large en chasse fixe"
+        );
         let base = image::RgbaImage::from_pixel(300, 80, image::Rgba([255, 255, 255, 255]));
         let a = crate::render::render(&base, &[outfit]);
         let b = crate::render::render(&base, &[mono]);

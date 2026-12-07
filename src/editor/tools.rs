@@ -5,8 +5,8 @@ use egui::Key;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Annotation, ArrowStyle, BracketSide, BubbleKind, EndShape, LineStyle, PALETTE, Pt, Rgba, Shape,
-    StepFormat, StepTail, TextStyle,
+    Annotation, ArrowStyle, BracketSide, BubbleKind, EndShape, LineStyle, PALETTE, PartStyle,
+    Piece, Pt, Rgba, Shape, StepFormat, StepTail, TextStyle,
 };
 use crate::ui::icons;
 
@@ -33,12 +33,21 @@ pub enum Tool {
     Polygon,
     /// Accolade.
     Bracket,
+    /// Flèches de cotation (cote, cote par l'extérieur), à part des flèches.
+    Dimension,
 }
 
 /// Outils : icône, nom, touche.
-pub const TOOLS: [(Tool, &str, &str, Key); 17] = [
+pub const TOOLS: [(Tool, &str, &str, Key); 18] = [
     (Tool::Select, icons::SELECT, "Sélection", Key::V),
     (Tool::Arrow, icons::ARROW, "Flèche", Key::A),
+    // Icône dessinée par la barre d'outils (pas de glyphe Lucide « cote »).
+    (
+        Tool::Dimension,
+        "",
+        "Cote (flèche de mesure, avec ou sans texte)",
+        Key::D,
+    ),
     (Tool::Line, icons::LINE, "Ligne", Key::L),
     (Tool::Rect, icons::RECT, "Rectangle", Key::R),
     (Tool::Ellipse, icons::ELLIPSE, "Ellipse", Key::O),
@@ -149,7 +158,13 @@ impl Size {
 pub struct Style {
     pub color: Rgba,
     pub size: Size,
+    /// Flèche de l'outil Flèche.
     pub arrow: ArrowStyle,
+    /// Cote de l'outil Cote ([`ArrowStyle::Dimension`] ou [`ArrowStyle::Inward`]).
+    pub dimension: ArrowStyle,
+    /// Flèche avec texte (outil Flèche) : la flèche posée ouvre la saisie du texte.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub arrow_label: bool,
     /// Rectangle et ellipse pleins.
     pub fill: bool,
     /// Rectangle aux coins arrondis.
@@ -174,6 +189,8 @@ pub struct Style {
     pub bubble: BubbleKind,
     pub step_format: StepFormat,
     pub step_tail: StepTail,
+    /// Forme de la pointe des bulles (pointe pleine, lien, flèche).
+    pub bubble_tail: StepTail,
     /// Couleur du numéro des pastilles (`None` : automatique).
     pub step_text: Option<Rgba>,
     /// Polygone fermé.
@@ -190,6 +207,35 @@ pub struct Style {
     /// dessin » ; 0 : `fill` décide.
     #[serde(skip_serializing_if = "is_zero")]
     pub fill_level: f32,
+    /// Cote avec texte (D44) : la cote posée ouvre la saisie de son texte.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dim_label: bool,
+    /// Épaisseur libre (curseur « Épaisseur » des options de dessin), en points
+    /// d'écran ; `None` : celle de S / M / L. Gardée par les préréglages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_stroke: Option<f32>,
+    /// Taille de texte libre (curseur « Taille du texte »), en points d'écran ;
+    /// `None` : celle de S / M / L.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_text: Option<f32>,
+    /// Cotes : réglages de chaque ligne de rappel (D45), gardés par les préréglages.
+    #[serde(skip_serializing_if = "parts_are_default")]
+    pub dim_extensions: [PartStyle; 2],
+    /// Cotes : couleur du texte (`None` : celle de la flèche).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dim_label_color: Option<Rgba>,
+    /// Cotes : angle du texte par rapport à l'image, en degrés (`None` : le long de
+    /// la cote).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dim_label_angle: Option<f32>,
+    /// Formes composées : réglages de leurs parties (D51), outil par outil (bulle,
+    /// pastille, loupe…). Gardés par les préréglages.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pieces: std::collections::BTreeMap<Tool, std::collections::BTreeMap<Piece, PartStyle>>,
+}
+
+fn parts_are_default(parts: &[PartStyle; 2]) -> bool {
+    *parts == [PartStyle::default(); 2]
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -223,6 +269,7 @@ impl Default for Style {
             bubble: BubbleKind::Tail,
             step_format: StepFormat::Number,
             step_tail: StepTail::Pointer,
+            bubble_tail: StepTail::Pointer,
             step_text: None,
             poly_closed: false,
             poly_start: EndShape::Plain,
@@ -230,6 +277,15 @@ impl Default for Style {
             bracket: BracketSide::Left,
             stamp_scale: 1.0,
             fill_level: 0.0,
+            dim_label: false,
+            dimension: ArrowStyle::Dimension,
+            arrow_label: false,
+            custom_stroke: None,
+            custom_text: None,
+            dim_extensions: [PartStyle::default(); 2],
+            dim_label_color: None,
+            dim_label_angle: None,
+            pieces: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -245,8 +301,8 @@ pub struct Metrics {
 impl Style {
     pub fn metrics(&self, density: f32) -> Metrics {
         Metrics {
-            stroke: self.size.stroke() * density,
-            text: self.size.text() * density,
+            stroke: self.custom_stroke.unwrap_or(self.size.stroke()) * density,
+            text: self.custom_text.unwrap_or(self.size.text()) * density,
             stamp: self.size.stamp() * density * self.stamp_factor(),
         }
     }
@@ -285,7 +341,11 @@ impl Style {
                 Shape::Rect { .. } | Shape::Ellipse { .. } | Shape::Polygon { .. }
             );
         ann.shadow = self.shadow && ann.can_have_shadow();
+        if self.labels_dimensions(&ann.shape) {
+            ann.dimension_label = Some(crate::model::DimensionLabel::new(m.text));
+        }
         self.apply_options(&mut ann);
+        self.apply_parts(&mut ann);
         // Nouveaux textes : sans contour, sauf s'il est demandé.
         if ann.text_style.outline.is_none() {
             ann.text_style.outline = Some(false);
@@ -314,13 +374,84 @@ impl Style {
             Shape::Bubble { .. } => {
                 ann.text_style = self.text_style;
                 ann.bubble = self.bubble;
+                ann.bubble_tail = self.bubble_tail;
             }
             Shape::Step { .. } => {
                 ann.step_format = self.step_format;
                 ann.step_tail = self.step_tail;
                 ann.text_color = self.step_text;
             }
+            Shape::Arrow { .. } if ann.dimension_label.is_some() => {
+                ann.text_style = self.text_style;
+            }
             _ => {}
+        }
+    }
+
+    /// Cotes : réglages des lignes de rappel et du texte (une nouvelle cote, ou un
+    /// préréglage appliqué à la cote sélectionnée). Pas dans [`Self::apply`] : une
+    /// couleur changée sur plusieurs formes à la fois ne les efface pas.
+    pub fn apply_parts(&self, ann: &mut Annotation) {
+        ann.pieces = self
+            .pieces
+            .get(&tool_of(&ann.shape))
+            .cloned()
+            .unwrap_or_default();
+        if ann.dimension().is_none() {
+            return;
+        }
+        let [first, second] = self.dim_extensions;
+        ann.extension_style = first;
+        ann.extension_end = (second != first).then_some(second);
+        if let Some(label) = &mut ann.dimension_label {
+            label.color = self.dim_label_color;
+            label.angle = self.dim_label_angle;
+        }
+    }
+
+    /// Reprend les réglages des parties d'une cote (voir [`Self::apply_parts`]).
+    pub fn adopt_parts(&mut self, ann: &Annotation) {
+        let tool = tool_of(&ann.shape);
+        if ann.pieces.is_empty() {
+            self.pieces.remove(&tool);
+        } else {
+            self.pieces.insert(tool, ann.pieces.clone());
+        }
+        if ann.dimension().is_none() {
+            return;
+        }
+        self.dim_extensions = [ann.extension_part(0), ann.extension_part(1)];
+        let label = ann.dimension_label.as_ref();
+        self.dim_label_color = label.and_then(|l| l.color);
+        self.dim_label_angle = label.and_then(|l| l.angle);
+    }
+
+    /// Une flèche de cette forme reçoit-elle un texte (vignettes « avec texte » de
+    /// l'outil Cote, bouton « Texte » de l'outil Flèche) ?
+    pub fn labels_dimensions(&self, shape: &Shape) -> bool {
+        match shape {
+            Shape::Arrow { style, .. } if style.is_dimension() => self.dim_label,
+            Shape::Arrow { .. } => self.arrow_label,
+            _ => false,
+        }
+    }
+
+    /// Flèche de l'outil Flèche. Une cote retenue d'avant l'outil Cote : flèche
+    /// simple.
+    pub fn arrow_kind(&self) -> ArrowStyle {
+        if self.arrow.is_dimension() {
+            ArrowStyle::Simple
+        } else {
+            self.arrow
+        }
+    }
+
+    /// Cote de l'outil Cote.
+    pub fn dimension_kind(&self) -> ArrowStyle {
+        if self.dimension.is_dimension() {
+            self.dimension
+        } else {
+            ArrowStyle::Dimension
         }
     }
 
@@ -331,7 +462,23 @@ impl Style {
         ann.shadow = self.shadow && ann.can_have_shadow();
         let radius = self.radius(m);
         match &mut ann.shape {
-            Shape::Arrow { style, .. } => *style = self.arrow,
+            Shape::Arrow { style, .. } => {
+                *style = if style.is_dimension() {
+                    self.dimension_kind()
+                } else {
+                    self.arrow_kind()
+                };
+                // Vignette « avec texte » : le texte est gardé (ou ajouté) ; une
+                // autre vignette le retire.
+                if self.labels_dimensions(&ann.shape) {
+                    let label = ann
+                        .dimension_label
+                        .get_or_insert_with(|| crate::model::DimensionLabel::new(m.text));
+                    label.size = m.text;
+                } else {
+                    ann.dimension_label = None;
+                }
+            }
             Shape::Rect { radius: r, .. } => {
                 *r = radius;
                 ann.fill = self.fill;
@@ -373,6 +520,9 @@ impl Style {
         let before = ann.clone();
         self.apply(ann, m);
         ann.width = before.width;
+        if let (Some(label), Some(old)) = (&mut ann.dimension_label, &before.dimension_label) {
+            label.size = old.size;
+        }
         match (&mut ann.shape, &before.shape) {
             (Shape::Text { size, .. }, Shape::Text { size: old, .. })
             | (Shape::Bubble { size, .. }, Shape::Bubble { size: old, .. })
@@ -387,13 +537,84 @@ impl Style {
         }
     }
 
+    /// S / M / L choisi : l'épaisseur et la taille de texte libres sont oubliées.
+    pub fn set_size(&mut self, size: Size) {
+        self.size = size;
+        self.custom_stroke = None;
+        self.custom_text = None;
+    }
+
+    /// Épaisseur ou taille de texte libre en cours (aucune lettre S / M / L n'est
+    /// alors mise en avant).
+    pub fn has_custom_size(&self) -> bool {
+        self.custom_stroke.is_some() || self.custom_text.is_some()
+    }
+
+    /// Reprend l'épaisseur du trait et la taille du texte d'une annotation (`density` :
+    /// pixels par point) : la lettre S / M / L qui correspond, sinon une valeur libre.
+    /// Avec [`Self::adopt`], un préréglage enregistré depuis une forme garde ses
+    /// tailles.
+    pub fn adopt_sizes(&mut self, ann: &Annotation, density: f32) {
+        let d = density.max(f32::EPSILON);
+        let close = |a: f32, b: f32| (a - b).abs() < 0.05;
+        let letter = |v: f32, of: fn(Size) -> f32| {
+            [Size::S, Size::M, Size::L]
+                .into_iter()
+                .find(|s| close(of(*s), v))
+        };
+        match &ann.shape {
+            Shape::Text { size, .. } | Shape::Bubble { size, .. } | Shape::Label { size, .. } => {
+                let v = size / d;
+                match letter(v, Size::text) {
+                    Some(s) => {
+                        self.size = s;
+                        self.custom_text = None;
+                    }
+                    None => self.custom_text = Some(v),
+                }
+                self.custom_stroke = None;
+            }
+            shape if is_stroked(shape) || matches!(shape, Shape::Step { .. }) => {
+                let v = ann.width / d;
+                match letter(v, Size::stroke) {
+                    Some(s) => {
+                        self.size = s;
+                        self.custom_stroke = None;
+                    }
+                    None => self.custom_stroke = Some(v),
+                }
+                // Texte d'une cote : libre s'il ne suit pas la lettre retenue.
+                let text = self.size.text();
+                self.custom_text = ann
+                    .dimension_label
+                    .as_ref()
+                    .map(|l| l.size / d)
+                    .filter(|t| !close(text, *t));
+            }
+            _ => {}
+        }
+    }
+
     /// Reprend les options d'une annotation qu'on vient de sélectionner : les
     /// réglages affichés sont les siens.
     pub fn adopt(&mut self, ann: &Annotation) {
         self.color = ann.color;
         self.shadow = ann.shadow;
         match &ann.shape {
-            Shape::Arrow { style, .. } => self.arrow = *style,
+            Shape::Arrow { style, .. } => {
+                let labelled = ann.dimension_label.is_some();
+                if style.is_dimension() {
+                    self.dimension = *style;
+                    self.dim_label = labelled;
+                } else {
+                    self.arrow = *style;
+                    self.arrow_label = labelled;
+                }
+                if labelled {
+                    self.text_style = ann.text_style;
+                }
+                self.adopt_parts(ann);
+            }
             Shape::Rect { radius, .. } => {
                 self.rounded = *radius > 0.0;
                 self.fill = ann.fill;
@@ -418,6 +639,7 @@ impl Style {
             Shape::Bubble { .. } => {
                 self.text_style = ann.text_style;
                 self.bubble = ann.bubble;
+                self.bubble_tail = ann.bubble_tail;
             }
             Shape::Step { .. } => {
                 self.step_format = ann.step_format;
@@ -436,6 +658,9 @@ impl Style {
         if matches!(ann.shape, Shape::Rect { .. } | Shape::Ellipse { .. }) {
             self.dim_outside = ann.dim_outside;
             self.blur_outside = ann.blur_outside;
+        }
+        if !matches!(ann.shape, Shape::Arrow { .. }) {
+            self.adopt_parts(ann);
         }
     }
 }
@@ -521,6 +746,7 @@ pub const TEXT_STAMPS: [&str; 14] = [
 /// Outil correspondant à une annotation (pour savoir quelles options afficher).
 pub fn tool_of(shape: &Shape) -> Tool {
     match shape {
+        Shape::Arrow { style, .. } if style.is_dimension() => Tool::Dimension,
         Shape::Arrow { .. } => Tool::Arrow,
         Shape::Line { .. } => Tool::Line,
         Shape::Rect { .. } => Tool::Rect,
@@ -544,10 +770,14 @@ pub fn tool_of(shape: &Shape) -> Tool {
 /// qui ne se trace pas (sélection, texte, bulle, tampon).
 pub fn new_shape(tool: Tool, p: Pt, style: &Style, m: Metrics, next_step: u32) -> Option<Shape> {
     Some(match tool {
-        Tool::Arrow => Shape::Arrow {
+        Tool::Arrow | Tool::Dimension => Shape::Arrow {
             from: p,
             to: p,
-            style: style.arrow,
+            style: if tool == Tool::Dimension {
+                style.dimension_kind()
+            } else {
+                style.arrow_kind()
+            },
             bend: None,
             ends: crate::model::DimensionEnds::default(),
         },
@@ -683,6 +913,30 @@ mod tests {
     }
 
     #[test]
+    fn dimensions_have_their_own_tool() {
+        let mut style = Style::default();
+        let arrow = new_shape(Tool::Arrow, Pt::default(), &style, M, 1).unwrap();
+        let dim = new_shape(Tool::Dimension, Pt::default(), &style, M, 1).unwrap();
+        assert!(matches!(arrow, Shape::Arrow { style: ArrowStyle::Simple, .. }));
+        assert!(matches!(dim, Shape::Arrow { style: ArrowStyle::Dimension, .. }));
+        assert_eq!(tool_of(&arrow), Tool::Arrow);
+        assert_eq!(tool_of(&dim), Tool::Dimension);
+        // Réglage d'avant l'outil Cote : une cote retenue pour l'outil Flèche
+        // donne une flèche simple.
+        style.arrow = ArrowStyle::Inward;
+        let arrow = new_shape(Tool::Arrow, Pt::default(), &style, M, 1).unwrap();
+        assert!(matches!(arrow, Shape::Arrow { style: ArrowStyle::Simple, .. }));
+        // Texte : sur la cote par l'extérieur, et sur une flèche simple.
+        style.dimension = ArrowStyle::Inward;
+        style.dim_label = true;
+        let dim = new_shape(Tool::Dimension, Pt::default(), &style, M, 1).unwrap();
+        assert!(style.annotate(dim, M).dimension_label.is_some());
+        assert!(style.annotate(arrow.clone(), M).dimension_label.is_none());
+        style.arrow_label = true;
+        assert!(style.annotate(arrow, M).dimension_label.is_some());
+    }
+
+    #[test]
     fn pen_skips_points_too_close() {
         let mut shape = new_shape(Tool::Pen, Pt::new(0.0, 0.0), &Style::default(), M, 1).unwrap();
         extend_shape(&mut shape, Pt::new(0.5, 0.5), false);
@@ -770,6 +1024,31 @@ mod tests {
         assert_eq!(other.arrow, ArrowStyle::Double);
         assert!(other.shadow);
         assert_eq!(other.color, PALETTE[4].0);
+    }
+
+    #[test]
+    fn presets_keep_a_free_stroke_width() {
+        // Rectangle élargi au curseur (12 px à densité 2) : le style repris en garde
+        // l'épaisseur, et la forme refaite avec ce style aussi.
+        let style = Style::default();
+        let shape = new_shape(Tool::Rect, Pt::default(), &style, M, 1).unwrap();
+        let mut ann = style.annotate(shape, M);
+        ann.width = 12.0;
+        let mut preset = Style::default();
+        preset.adopt(&ann);
+        preset.adopt_sizes(&ann, 2.0);
+        assert_eq!(preset.custom_stroke, Some(6.0));
+        assert!(preset.has_custom_size());
+        let again = preset.metrics(2.0);
+        assert_eq!(again.stroke, 12.0);
+        // Une épaisseur de lettre reste une lettre.
+        ann.width = Size::L.stroke() * 2.0;
+        preset.adopt_sizes(&ann, 2.0);
+        assert_eq!((preset.size, preset.custom_stroke), (Size::L, None));
+        // S / M / L oublie la valeur libre.
+        preset.custom_stroke = Some(9.0);
+        preset.set_size(Size::S);
+        assert!(!preset.has_custom_size());
     }
 
     #[test]

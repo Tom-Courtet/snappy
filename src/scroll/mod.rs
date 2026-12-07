@@ -243,7 +243,7 @@ fn session(store: Store, zone: Zone) -> Result<()> {
     let Some(img) = stitcher.image() else {
         return Ok(());
     };
-    let path = history::save_capture(&store.captures_dir(), &img)?;
+    let path = history::save_capture(&store, &img)?;
     log::info!(
         "capture avec défilement : {}x{} px → {}",
         img.width(),

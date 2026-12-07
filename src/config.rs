@@ -77,6 +77,9 @@ pub struct Config {
     pub qr_open_browser: bool,
     /// Enregistrement vidéo (lu par l'enregistrement vidéo).
     pub video: VideoSettings,
+    /// Dossier des captures (l'espace de travail « Base » et ses sous-dossiers).
+    /// Vide : `captures/` dans le dossier des données, comme avant.
+    pub captures_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -107,6 +110,7 @@ impl Default for Config {
             ocr_copy_without_window: false,
             qr_open_browser: true,
             video: VideoSettings::default(),
+            captures_dir: None,
         }
     }
 }
@@ -184,8 +188,8 @@ impl AfterCapture {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipboardContent {
-    /// Comportement actuel de Snappy : l'image après « Copier », l'écran entier et
-    /// la zone précédente ; rien après « Enregistrer » et « Annoter ».
+    /// Comportement de Snappy : l'image après « Copier », « Enregistrer », l'écran
+    /// entier et la zone précédente ; rien après « Annoter ».
     #[default]
     Snappy,
     /// L'image et le fichier (coller dans le Finder colle le fichier).
@@ -581,8 +585,17 @@ impl Store {
         std::env::temp_dir().join(format!("snappy-{:016x}.sock", h.finish()))
     }
 
-    /// Captures d'origine et leurs annotations.
+    /// Captures d'origine et leurs annotations : le dossier choisi dans les
+    /// réglages, sinon `captures/` dans le dossier des données.
     pub fn captures_dir(&self) -> PathBuf {
+        self.peek()
+            .captures_dir
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| self.default_captures_dir())
+    }
+
+    /// Dossier des captures par défaut.
+    pub fn default_captures_dir(&self) -> PathBuf {
         self.root.join(CAPTURES_DIR)
     }
 
@@ -776,9 +789,33 @@ mod tests {
         assert!(config.qr_open_browser);
         assert_eq!(config.video, VideoSettings::default());
         assert_eq!(config.video.quality.fps(), 30);
+        assert_eq!(store.captures_dir(), dir.path().join("captures"));
         // Un fichier vide aussi.
         fs::write(store.config_path(), "{}").unwrap();
         assert_eq!(store.load(), Config::default());
+    }
+
+    #[test]
+    fn captures_go_to_the_chosen_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.captures_dir(), dir.path().join("captures"));
+        let chosen = dir.path().join("Téléchargements");
+        store
+            .save(&Config {
+                captures_dir: Some(chosen.clone()),
+                ..Config::default()
+            })
+            .unwrap();
+        assert_eq!(store.captures_dir(), chosen);
+        // Chemin vide : le dossier par défaut.
+        store
+            .save(&Config {
+                captures_dir: Some(PathBuf::new()),
+                ..Config::default()
+            })
+            .unwrap();
+        assert_eq!(store.captures_dir(), dir.path().join("captures"));
     }
 
     #[test]
@@ -842,7 +879,10 @@ mod tests {
     fn new_actions_get_their_default_hotkeys_unless_cleared() {
         // Ancien fichier : aucun raccourci réglé pour les nouvelles actions.
         let mut config: Config = serde_json::from_str(r#"{"extra_hotkeys": {}}"#).unwrap();
-        assert_eq!(config.hotkey(Mode::Workspace), DEFAULT_HOTKEYS.get(Mode::Workspace));
+        assert_eq!(
+            config.hotkey(Mode::Workspace),
+            DEFAULT_HOTKEYS.get(Mode::Workspace)
+        );
         assert!(!config.hotkey(Mode::Workspace).is_empty());
         assert!(!config.hotkey(Mode::Video).is_empty());
         // Sans raccourci par défaut : rien.
@@ -859,7 +899,10 @@ mod tests {
             let text = DEFAULT_HOTKEYS.get(mode);
             if !text.is_empty() {
                 use std::str::FromStr;
-                assert!(global_hotkey::hotkey::HotKey::from_str(text).is_ok(), "{text}");
+                assert!(
+                    global_hotkey::hotkey::HotKey::from_str(text).is_ok(),
+                    "{text}"
+                );
             }
         }
     }

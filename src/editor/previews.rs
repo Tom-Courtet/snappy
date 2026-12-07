@@ -176,12 +176,12 @@ fn tool_shapes(
         Tool::Select => None,
         // Cotes : à plat, en bas, assez courtes pour que les bouts et les lignes de
         // rappel tiennent.
-        Tool::Arrow if style.arrow == crate::model::ArrowStyle::Inward => {
+        Tool::Dimension if style.dimension_kind() == crate::model::ArrowStyle::Inward => {
             drag(place(36.0, 44.0), place(62.0, 44.0))
         }
-        Tool::Arrow if style.arrow == crate::model::ArrowStyle::Dimension => {
-            drag(place(18.0, 44.0), place(80.0, 44.0))
-        }
+        Tool::Dimension => drag(place(18.0, 44.0), place(80.0, 44.0)),
+        // Flèche avec texte : à plat, le texte au milieu.
+        Tool::Arrow if style.arrow_label => drag(place(10.0, 34.0), place(86.0, 34.0)),
         Tool::Arrow => drag(place(14.0, 50.0), place(82.0, 12.0)),
         Tool::Line => drag(place(14.0, 46.0), place(82.0, 14.0)),
         Tool::Rect | Tool::Ellipse => drag(place(18.0, 12.0), place(78.0, 48.0)),
@@ -341,11 +341,96 @@ fn stamp_shape(
 /// Vignette d'un outil à ce style : `w` × `h` pixels, la forme type au centre.
 /// `assets` : dossier des tampons personnels (aperçu d'un tampon image).
 pub fn render_tool(tool: Tool, style: &Style, w: u32, h: u32, assets: Option<&Path>) -> RgbaImage {
+    // Flèches : dessinées trois fois plus grandes, puis réduites. Les tailles
+    // minimales du rendu (pointe d'au moins 12 pixels) ne pèsent plus dans une
+    // petite vignette, et le trait, un peu plus fin, y laisse des pointes à
+    // l'échelle de la flèche.
+    if matches!(tool, Tool::Arrow | Tool::Dimension) && w.max(h) < 400 {
+        let big = draw_tool(tool, style, w * SUPERSAMPLE, h * SUPERSAMPLE, assets, 0.75);
+        return shrink(&big, w, h);
+    }
+    draw_tool(tool, style, w, h, assets, 1.0)
+}
+
+/// Échelle d'écran sous laquelle les vignettes sont dessinées à cette échelle puis
+/// réduites : un écran Retina (2×).
+const MIN_DRAW_SCALE: f32 = 2.0;
+
+/// Vignette d'un outil de `size` points sur un écran à `ppp` pixels par point.
+///
+/// Sur un écran 1× (Windows à 100 %), la vignette dessinée à sa taille en pixels
+/// serait deux fois plus petite que sur un Mac : les tailles minimales du rendu
+/// (pointes, poignées, bulles) y prendraient deux fois plus de place, et les
+/// formes déborderaient. Elle est donc dessinée comme sur un écran 2×, puis
+/// réduite : mêmes proportions partout.
+pub fn tool_image(
+    tool: Tool,
+    style: &Style,
+    size: Vec2,
+    ppp: f32,
+    assets: Option<&Path>,
+) -> RgbaImage {
+    let (w, h) = pixels(size, ppp);
+    if ppp >= MIN_DRAW_SCALE {
+        return render_tool(tool, style, w, h, assets);
+    }
+    let (bw, bh) = pixels(size, MIN_DRAW_SCALE);
+    shrink(&render_tool(tool, style, bw, bh, assets), w, h)
+}
+
+/// Agrandissement du dessin des vignettes de flèche (voir [`render_tool`]).
+const SUPERSAMPLE: u32 = 3;
+
+/// Réduit une image à `w` × `h`, sans liseré sombre au bord des traits sur fond
+/// transparent (moyenne faite sur les couleurs prémultipliées).
+fn shrink(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
+    let mut pre = img.clone();
+    for p in pre.pixels_mut() {
+        let a = u16::from(p[3]);
+        for c in 0..3 {
+            p[c] = ((u16::from(p[c]) * a + 127) / 255) as u8;
+        }
+    }
+    let mut out = image::imageops::resize(&pre, w, h, image::imageops::FilterType::Triangle);
+    for p in out.pixels_mut() {
+        let a = u16::from(p[3]);
+        for c in 0..3 {
+            if let Some(v) = (u16::from(p[c]) * 255 + a / 2).checked_div(a) {
+                p[c] = v.min(255) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// [`render_tool`] à la taille `w` × `h`, trait multiplié par `stroke`.
+fn draw_tool(
+    tool: Tool,
+    style: &Style,
+    w: u32,
+    h: u32,
+    assets: Option<&Path>,
+    stroke: f32,
+) -> RgbaImage {
     let (wf, hf) = (w as f32, h as f32);
     let d = (wf / SCENE.0).min(hf / SCENE.1);
     let (ox, oy) = ((wf - SCENE.0 * d) / 2.0, (hf - SCENE.1 * d) / 2.0);
     let place = move |x: f32, y: f32| Pt::new(ox + x * d, oy + y * d);
-    let m = style.metrics(d);
+    let mut m = style.metrics(d);
+    // Vignettes à la taille M au plus : un trait, un texte ou un tampon plus grand
+    // (taille L, réglage à la main) remplirait la vignette et on ne reconnaîtrait
+    // plus la forme. Le dessin, lui, garde la taille choisie.
+    let medium = Style {
+        size: Size::M,
+        custom_stroke: None,
+        custom_text: None,
+        stamp_scale: 1.0,
+        ..style.clone()
+    }
+    .metrics(d);
+    m.stroke = m.stroke.min(medium.stroke) * stroke;
+    m.text = m.text.min(medium.text);
+    m.stamp = m.stamp.min(medium.stamp);
     let base = if needs_content(tool) {
         content(w, h, &place, d, paper(style.color))
     } else {
@@ -370,6 +455,11 @@ pub fn render_tool(tool: Tool, style: &Style, w: u32, h: u32, assets: Option<&Pa
             let mut ann = style.annotate(s, m);
             if let Shape::Text { .. } = ann.shape {
                 ann.text_style = style.text_style;
+            }
+            // Cote avec texte : un T entre les pointes.
+            if let Some(label) = &mut ann.dimension_label {
+                label.text = "T".into();
+                label.size *= 1.6;
             }
             ann
         })
@@ -470,8 +560,8 @@ impl Previews {
     ) -> TextureId {
         let ppp = ctx.pixels_per_point();
         let k = key(Sample::Tool(tool), style_hash(style), size, ppp);
-        self.get(ctx, k, pixels(size, ppp), |w, h| {
-            render_tool(tool, style, w, h, assets)
+        self.get(ctx, k, pixels(size, ppp), |_, _| {
+            tool_image(tool, style, size, ppp, assets)
         })
     }
 
@@ -623,6 +713,78 @@ mod tests {
         assert_eq!(pixels(Vec2::new(0.1, 0.1), 1.0), (1, 1));
     }
 
+    /// Sur un écran 1×, une vignette garde les proportions de l'écran 2× : la part
+    /// de la vignette couverte par la forme reste la même.
+    #[test]
+    fn tiles_keep_their_proportions_on_a_1x_screen() {
+        let size = Vec2::new(56.0, 36.0);
+        let mut styles = vec![(Tool::Rect, Style::default())];
+        for arrow in [ArrowStyle::Big, ArrowStyle::Dimension, ArrowStyle::Inward] {
+            styles.push((
+                Tool::Arrow,
+                Style {
+                    arrow,
+                    size: Size::L,
+                    ..Style::default()
+                },
+            ));
+        }
+        let cover = |img: &RgbaImage| {
+            img.pixels().map(|p| f32::from(p[3]) / 255.0).sum::<f32>()
+                / (img.width() * img.height()) as f32
+        };
+        for (tool, style) in styles {
+            let one = tool_image(tool, &style, size, 1.0, None);
+            let two = tool_image(tool, &style, size, 2.0, None);
+            assert_eq!(one.dimensions(), (56, 36));
+            assert_eq!(two.dimensions(), (112, 72));
+            let (a, b) = (cover(&one), cover(&two));
+            assert!(
+                (a / b - 1.0).abs() < 0.1,
+                "{tool:?} {:?} : {a:.3} à 1×, {b:.3} à 2×",
+                style.arrow
+            );
+        }
+    }
+
+    /// Un trait épais (L, ou largeur à la main) ne remplit pas la vignette : elle
+    /// reste celle de la taille M, par défaut.
+    #[test]
+    fn thick_strokes_are_capped_in_tiles() {
+        let medium = Style {
+            arrow: ArrowStyle::Big,
+            size: Size::M,
+            ..Style::default()
+        };
+        for thick in [
+            Style {
+                size: Size::L,
+                ..medium.clone()
+            },
+            Style {
+                custom_stroke: Some(24.0),
+                custom_text: Some(60.0),
+                ..medium.clone()
+            },
+        ] {
+            for tool in [Tool::Arrow, Tool::Rect, Tool::Line, Tool::Text, Tool::Step] {
+                assert_eq!(
+                    render_tool(tool, &thick, 112, 72, None),
+                    render_tool(tool, &medium, 112, 72, None)
+                );
+            }
+        }
+        // Plus fin que M : la vignette le montre.
+        let thin = Style {
+            size: Size::S,
+            ..medium.clone()
+        };
+        assert_ne!(
+            render_tool(Tool::Rect, &thin, 112, 72, None),
+            render_tool(Tool::Rect, &medium, 112, 72, None)
+        );
+    }
+
     /// Chaque outil dessine quelque chose dans sa vignette.
     #[test]
     fn every_tool_sample_draws_something() {
@@ -772,5 +934,46 @@ mod tests {
             image::imageops::overlay(&mut sheet, &tile, x, y);
         }
         sheet.save(dir.join("tampons.png")).unwrap();
+    }
+
+    /// Planche des vignettes de la flèche, pour les regarder :
+    /// `SNAPPY_TILES=planche.png cargo test arrow_tiles_sheet -- --ignored`.
+    #[test]
+    #[ignore]
+    fn arrow_tiles_sheet() {
+        let Ok(out) = std::env::var("SNAPPY_TILES") else {
+            return;
+        };
+        let w: u32 = std::env::var("SNAPPY_TILE_W").map_or(68, |v| v.parse().unwrap());
+        let h: u32 = std::env::var("SNAPPY_TILE_H").map_or(48, |v| v.parse().unwrap());
+        let variants = [
+            (ArrowStyle::Simple, false),
+            (ArrowStyle::Double, false),
+            (ArrowStyle::Big, false),
+            (ArrowStyle::Connector, false),
+            (ArrowStyle::Dimension, false),
+            (ArrowStyle::Dimension, true),
+            (ArrowStyle::Inward, false),
+        ];
+        let mut sheet = RgbaImage::from_pixel(
+            (w + 8) * variants.len() as u32 + 8,
+            h + 16,
+            image::Rgba([40, 40, 40, 255]),
+        );
+        for (k, (arrow, dim_label)) in variants.into_iter().enumerate() {
+            let style = Style {
+                arrow,
+                dim_label,
+                custom_stroke: std::env::var("SNAPPY_TILE_STROKE")
+                    .ok()
+                    .map(|v| v.parse().unwrap()),
+                ..Style::default()
+            };
+            let mut tile = RgbaImage::from_pixel(w, h, image::Rgba([235, 235, 235, 255]));
+            let img = render_tool(Tool::Arrow, &style, w, h, None);
+            image::imageops::overlay(&mut tile, &img, 0, 0);
+            image::imageops::overlay(&mut sheet, &tile, (8 + k as u32 * (w + 8)) as i64, 8);
+        }
+        sheet.save(out).unwrap();
     }
 }

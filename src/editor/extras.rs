@@ -608,8 +608,15 @@ impl Editor {
             .map(|&i| self.doc.annotations[i].clone())
             .collect();
         self.clip_assets = Some(render::assets_dir(&self.path));
+        // La forme va aussi dans le presse-papiers système, en image, pour la
+        // coller dans une autre application.
+        if let Some(img) = self.clip_picture()
+            && let Err(e) = history::copy_image(&img)
+        {
+            log::warn!("presse-papiers : {e:#}");
+        }
         // L'image du presse-papiers système à cet instant : si elle change ensuite
-        // (⌘C, autre app), c'est elle que ⌘V colle.
+        // (⌘C, autre app), c'est elle que ⌘V colle ; sinon, les formes copiées.
         self.clip_mark = system_image().map(|(_, m)| m);
         self.pastes = 0;
         let n = self.clip.len();
@@ -619,6 +626,29 @@ impl Editor {
             if n > 1 { "s" } else { "" },
             if n > 1 { "s" } else { "" }
         ));
+    }
+
+    /// Image des formes copiées, sur fond transparent, recadrée autour d'elles.
+    fn clip_picture(&self) -> Option<RgbaImage> {
+        let (w, h) = self.base.dimensions();
+        let bounds = self
+            .clip
+            .iter()
+            .map(|a| {
+                let margin = a.width + if a.shadow { 14.0 } else { 2.0 };
+                a.bounds(render::text_size).expand(margin)
+            })
+            .reduce(Bounds::union)?;
+        let x0 = bounds.min.x.floor().clamp(0.0, w as f32) as u32;
+        let y0 = bounds.min.y.floor().clamp(0.0, h as f32) as u32;
+        let x1 = bounds.max.x.ceil().clamp(0.0, w as f32) as u32;
+        let y1 = bounds.max.y.ceil().clamp(0.0, h as f32) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let assets = render::assets_dir(&self.path);
+        let full = render::render_with(&RgbaImage::new(w, h), &self.clip, Some(&assets));
+        Some(image::imageops::crop_imm(&full, x0, y0, x1 - x0, y1 - y0).to_image())
     }
 
     pub(super) fn cut_annotations(&mut self) {
@@ -742,7 +772,8 @@ impl Editor {
         let ann = self.style.annotate(shape, m);
         self.checkpoint();
         self.doc.annotations.push(ann);
-        self.select(Some(self.doc.annotations.len() - 1));
+        let index = self.doc.annotations.len() - 1;
+        self.select(Some(index));
         self.changed();
     }
 
@@ -913,6 +944,7 @@ impl Editor {
         self.selected = None;
         self.multi.clear();
         self.drag = None;
+        self.fit_armed = false;
         self.text = None;
         self.zoom = None;
         self.rendered = None;

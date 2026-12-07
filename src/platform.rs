@@ -77,6 +77,35 @@ pub fn activate(window: &impl HasWindowHandle) {
     let _ = window;
 }
 
+/// Place le curseur de la souris au point global `(x, y)` (points, coordonnées
+/// CoreGraphics ; `scale` : pixels par point de l'écran visé). Sert aux flèches du
+/// clavier pendant la sélection de zone.
+pub fn warp_cursor(x: f64, y: f64, scale: f64) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = scale;
+        macos::warp_cursor(x, y);
+    }
+    #[cfg(windows)]
+    windows::warp_cursor(x, y, scale);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = (x, y, scale);
+}
+
+/// Windows : Échap enfoncée alors que la surcouche n'a pas le clavier (le système
+/// peut refuser le premier plan à un processus lancé en arrière-plan). Toujours
+/// `false` ailleurs, et quand la surcouche a le clavier (egui reçoit alors la touche).
+pub fn escape_down_without_focus() -> bool {
+    #[cfg(windows)]
+    {
+        windows::escape_down_without_focus()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// macOS : icône dans le Dock et place dans ⌘Tab tant que cette fenêtre (ce
 /// processus) est ouverte. Snappy est une app de barre des menus (`LSUIElement`) :
 /// sans cet appel, ses fenêtres n'y apparaissent pas et sont difficiles à retrouver.
@@ -103,10 +132,14 @@ pub fn allow_foreground() {
 mod windows {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus, VK_ESCAPE};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumThreadWindows, GetWindowTextW, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
-        SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
+        BringWindowToTop, EnumThreadWindows, GetForegroundWindow, GetWindowTextW,
+        GetWindowThreadProcessId, HWND_TOPMOST, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
+        SWP_SHOWWINDOW, SetCursorPos, SetForegroundWindow, SetWindowPos,
     };
     use windows_sys::core::BOOL;
 
@@ -125,8 +158,48 @@ mod windows {
             return;
         };
         place(hwnd, frame, scale, SWP_SHOWWINDOW);
-        // SAFETY : `hwnd` est la fenêtre vivante que winit vient de créer.
-        unsafe { SetForegroundWindow(hwnd) };
+        take_focus(hwnd);
+    }
+
+    /// Premier plan et clavier. Si Windows refuse `SetForegroundWindow` (processus
+    /// lancé en arrière-plan), on se rattache un instant au fil de la fenêtre active,
+    /// ce qui lève le verrou.
+    fn take_focus(hwnd: HWND) {
+        // SAFETY : `hwnd` est la fenêtre vivante que winit vient de créer ; les fils
+        // rattachés sont détachés aussitôt.
+        unsafe {
+            if SetForegroundWindow(hwnd) != 0 {
+                return;
+            }
+            let front = GetForegroundWindow();
+            let theirs = GetWindowThreadProcessId(front, std::ptr::null_mut());
+            let ours = GetCurrentThreadId();
+            let attached = theirs != 0 && theirs != ours && AttachThreadInput(ours, theirs, 1) != 0;
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            if attached {
+                AttachThreadInput(ours, theirs, 0);
+            }
+        }
+    }
+
+    pub fn warp_cursor(x: f64, y: f64, scale: f64) {
+        let px = |v: f64| (v * scale).round() as i32;
+        // SAFETY : simple déplacement du curseur.
+        unsafe { SetCursorPos(px(x), px(y)) };
+    }
+
+    pub fn escape_down_without_focus() -> bool {
+        // SAFETY : lectures de l'état du système, sans pointeur conservé.
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+            if pid == GetCurrentProcessId() {
+                return false;
+            }
+            (GetAsyncKeyState(i32::from(VK_ESCAPE)) as u16) & 0x8000 != 0
+        }
     }
 
     /// Au premier plan absolu, en pixels physiques.
@@ -275,6 +348,13 @@ mod macos {
             NSRect::new(NSPoint::new(r.x, r.y), NSSize::new(r.width, r.height)),
             true,
         );
+    }
+
+    pub fn warp_cursor(x: f64, y: f64) {
+        use objc2_core_foundation::CGPoint;
+        // Le curseur suit la souris aussitôt après (pas de gel de 250 ms).
+        let _ = objc2_core_graphics::CGWarpMouseCursorPosition(CGPoint::new(x, y));
+        let _ = objc2_core_graphics::CGAssociateMouseAndMouseCursorPosition(true);
     }
 
     pub fn activate(window: &impl HasWindowHandle) {

@@ -26,8 +26,14 @@ fn icon(s: &str) -> RichText {
 /// [`set_scale`] autour de ces deux barres, à 1 partout ailleurs.
 static SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
 
-/// Échelle des grandes barres.
+/// Échelle des grandes barres. Moindre sous Windows, où ×1,3 paraissait trop gros
+/// (écrans à 100 % ou 125 %, plus denses en points que ceux du Mac).
+#[cfg(not(windows))]
 pub(super) const BIG_BARS: f32 = 1.3;
+/// Échelle des grandes barres. Moindre sous Windows, où ×1,3 paraissait trop gros
+/// (écrans à 100 % ou 125 %, plus denses en points que ceux du Mac).
+#[cfg(windows)]
+pub(super) const BIG_BARS: f32 = 1.1;
 
 pub(super) fn set_scale(k: f32) {
     SCALE.store(k.to_bits(), Ordering::Relaxed);
@@ -63,7 +69,7 @@ fn option_tile() -> Vec2 {
 }
 
 /// Choix sélectionnable : fond lime et texte noir quand il est actif.
-fn choice(ui: &mut Ui, selected: bool, text: RichText) -> egui::Response {
+pub(super) fn choice(ui: &mut Ui, selected: bool, text: RichText) -> egui::Response {
     let text = if selected {
         text.color(theme::ON_ACCENT_2)
     } else {
@@ -72,8 +78,30 @@ fn choice(ui: &mut Ui, selected: bool, text: RichText) -> egui::Response {
     ui.selectable_label(selected, text)
 }
 
+/// Icône de l'outil Cote, de côté `size` autour de `c` : deux lignes de rappel et
+/// une double flèche entre elles.
+fn dimension_icon(painter: &egui::Painter, c: egui::Pos2, size: f32, color: egui::Color32) {
+    let h = size * 0.42;
+    let w = size * 0.46;
+    let stroke = Stroke::new((size / 12.0).max(1.4), color);
+    for x in [c.x - w, c.x + w] {
+        painter.line_segment([egui::pos2(x, c.y - h), egui::pos2(x, c.y + h)], stroke);
+    }
+    let (a, b) = (egui::pos2(c.x - w + 1.5, c.y), egui::pos2(c.x + w - 1.5, c.y));
+    painter.line_segment([a, b], stroke);
+    let head = size * 0.2;
+    for (tip, dir) in [(a, 1.0), (b, -1.0)] {
+        for dy in [-1.0, 1.0] {
+            painter.line_segment(
+                [tip, egui::pos2(tip.x + dir * head, tip.y + dy * head * 0.8)],
+                stroke,
+            );
+        }
+    }
+}
+
 /// Pastille de couleur cliquable.
-fn swatch(ui: &mut Ui, color: Rgba, selected: bool) -> egui::Response {
+pub(super) fn swatch(ui: &mut Ui, color: Rgba, selected: bool) -> egui::Response {
     let k = scale();
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.0 * k), Sense::click());
     let painter = ui.painter();
@@ -108,6 +136,12 @@ impl Editor {
                 self.toolbar_cols = columns;
                 ui.ctx().request_repaint();
             }
+            // Les lignes en plus de la barre d'options passent par-dessus le haut de
+            // la colonne : les outils descendent avec elles (le nombre de colonnes,
+            // lui, ne change pas pendant le glissement).
+            if self.options_overhang > 0.0 {
+                ui.add_space(self.options_overhang);
+            }
             egui::ScrollArea::vertical()
                 .id_salt("outils")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -138,7 +172,22 @@ impl Editor {
     ) {
         let side = self.toolbar_side;
         let tip = format!("{name} ({})", key.name());
-        let response = choice(ui, self.tool == tool, icon(glyph)).on_hover_text(tip);
+        let selected = self.tool == tool;
+        let response = if glyph.is_empty() {
+            // Pas de glyphe (outil Cote) : un bouton de même taille, l'icône
+            // dessinée par-dessus.
+            let r = choice(ui, selected, icon(icons::RECT).color(egui::Color32::TRANSPARENT));
+            let color = if selected {
+                theme::ON_ACCENT_2
+            } else {
+                ui.style().interact_selectable(&r, selected).text_color()
+            };
+            dimension_icon(ui.painter(), r.rect.center(), theme::SIZE_ICON * scale(), color);
+            r
+        } else {
+            choice(ui, selected, icon(glyph))
+        };
+        let response = response.on_hover_text(tip);
         self.tool_cell = response.rect.size();
         // Lot « Aperçus et tampons » : un second clic sur l'outil actif ouvre
         // sa palette de préréglages (le panneau des tampons pour le tampon).
@@ -231,10 +280,80 @@ impl Editor {
         }
     }
 
-    pub(super) fn options_bar(&mut self, ui: &mut Ui) {
+    /// Barre d'options sur une seule ligne réservée ; les lignes en plus (une forme
+    /// sélectionnée, des options longues) passent par-dessus l'image en glissant vers
+    /// le bas, au lieu de décaler l'image. `margin` : marge verticale.
+    pub(super) fn options_panel(&mut self, ui: &mut Ui, margin: i8) {
+        let pad = vec2(12.0, f32::from(margin));
+        let reserved = (self.options_row_h + 2.0 * pad.y).max(2.0 * pad.y + 20.0);
+        let panel = egui::Panel::top("options")
+            .frame(egui::Frame::new().fill(theme::BG))
+            .exact_size(reserved)
+            .resizable(false)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.allocate_space(ui.available_size());
+            });
+        let top = panel.response.rect;
+        let ctx = ui.ctx().clone();
+        // Glissement : la hauteur montrée rejoint celle du contenu en 0,15 s.
+        let full = self.options_full_h.max(top.height());
+        let shown = ctx.animate_value_with_time(egui::Id::unique("options_glisse"), full, 0.15);
+        self.options_overhang = (shown - top.height()).max(0.0);
+        egui::Area::new(egui::Id::unique("barre_options"))
+            .fixed_pos(top.min)
+            .order(egui::Order::Middle)
+            .show(&ctx, |ui| {
+                let inner = top.width() - 2.0 * pad.x;
+                // La zone n'occupe que la hauteur montrée : l'image reste cliquable
+                // dessous. Le contenu est posé dans une sous-zone qui ne compte pas
+                // dans la taille de la zone, et coupé à la hauteur montrée (les
+                // éléments coupés ne réagissent pas non plus).
+                let (shown_rect, _) =
+                    ui.allocate_exact_size(vec2(top.width(), shown), Sense::hover());
+                let mut content = ui.new_child(egui::UiBuilder::new().max_rect(
+                    egui::Rect::from_min_size(shown_rect.min, vec2(top.width(), 4000.0)),
+                ));
+                content.set_clip_rect(shown_rect.intersect(ui.clip_rect()));
+                let frame = egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::symmetric(pad.x as i8, margin))
+                    .show(&mut content, |ui| {
+                        ui.set_width(inner);
+                        self.options_bar(ui)
+                    });
+                let (first_row, wrapped) = frame.inner;
+                let height = frame.response.rect.height();
+                self.options_full_h = height;
+                // Hauteur réservée : la plus haute ligne seule vue, pour que l'image
+                // ne bouge plus au fil des outils et des sélections.
+                let row = if wrapped {
+                    first_row
+                } else {
+                    height - 2.0 * pad.y
+                };
+                if row > self.options_row_h + 0.5 {
+                    self.options_row_h = row;
+                }
+                // Lignes en plus : un liseré les sépare de l'image.
+                if shown > top.height() + 1.0 {
+                    let y = top.min.y + shown;
+                    ui.painter().with_clip_rect(ctx.content_rect()).hline(
+                        top.x_range(),
+                        y,
+                        Stroke::new(1.0, theme::BORDER),
+                    );
+                }
+            });
+    }
+
+    /// Contenu de la barre d'options. Rend la hauteur de la première ligne (couleurs
+    /// et tailles) et si le contenu passe à la ligne.
+    pub(super) fn options_bar(&mut self, ui: &mut Ui) -> (f32, bool) {
         ui.horizontal_wrapped(|ui| {
             grow(ui);
             ui.spacing_mut().item_spacing.x = 4.0;
+            let start = ui.cursor().min.y;
             self.color_options(ui);
             ui.separator();
             for (size, label, key) in [
@@ -244,17 +363,18 @@ impl Editor {
             ] {
                 if choice(
                     ui,
-                    self.style.size == size,
+                    self.style.size == size && !self.style.has_custom_size(),
                     RichText::new(label).size(theme::SIZE_M * text_scale()),
                 )
                 .on_hover_text(format!("Épaisseur et taille ({key})"))
                 .clicked()
                 {
-                    self.style.size = size;
+                    self.style.set_size(size);
                     self.force_size = true;
                     self.style_changed();
                 }
             }
+            let first_bottom = ui.min_rect().max.y;
             ui.separator();
             self.shape_options(ui);
             self.extra_options(ui);
@@ -279,7 +399,10 @@ impl Editor {
                 self.selection_actions(ui);
                 self.multi_actions(ui);
             }
-        });
+            let first = ui.min_rect().height().min(first_bottom - start);
+            (first, ui.cursor().min.y > start + 1.0)
+        })
+        .inner
     }
 
     pub(super) fn color_options(&mut self, ui: &mut Ui) {
@@ -349,36 +472,19 @@ impl Editor {
         let mut changed = false;
         match tool {
             Tool::Arrow => {
-                for (style, glyph, tip) in [
-                    (ArrowStyle::Simple, icons::ARROW, "Flèche simple"),
-                    (ArrowStyle::Double, icons::ARROW_DOUBLE, "Double pointe"),
-                    (ArrowStyle::Big, icons::ARROW_BIG, "Grosse flèche"),
-                    (
-                        ArrowStyle::Connector,
-                        icons::CONNECTOR,
-                        "Connecteur (ronds aux bouts)",
-                    ),
-                    (
-                        ArrowStyle::Dimension,
-                        icons::ARROW_DOUBLE,
-                        "Cote avec lignes de rappel (poignée du milieu : leur longueur)",
-                    ),
-                    (
-                        ArrowStyle::Inward,
-                        icons::ARROW_DOUBLE,
-                        "Cote par l'extérieur, avec lignes de rappel (poignée du milieu : \
-                         leur longueur)",
-                    ),
+                for (style, tip) in [
+                    (ArrowStyle::Simple, "Flèche simple"),
+                    (ArrowStyle::Double, "Double pointe"),
+                    (ArrowStyle::Big, "Grosse flèche"),
+                    (ArrowStyle::Connector, "Connecteur (ronds aux bouts)"),
                 ] {
-                    // Lot « Aperçus et tampons » : la variante rendue (l'icône reste
-                    // dans l'infobulle).
-                    let _ = glyph;
+                    // Lot « Aperçus et tampons » : la variante rendue.
                     let variant = Style {
                         arrow: style,
                         ..self.style.clone()
                     };
                     if self
-                        .variant_tile(ui, Tool::Arrow, &variant, self.style.arrow == style)
+                        .variant_tile(ui, Tool::Arrow, &variant, self.style.arrow_kind() == style)
                         .on_hover_text(tip)
                         .clicked()
                     {
@@ -386,12 +492,74 @@ impl Editor {
                         changed = true;
                     }
                 }
-                let hint = if self.style.arrow.is_dimension() {
-                    "poignée du milieu : longueur des rappels"
-                } else {
-                    "poignée du milieu : courber"
-                };
-                ui.label(RichText::new(format!("{} {hint}", icons::CURVE)).color(theme::TEXT_DIM));
+                // Texte sur la flèche : tapé dès la flèche posée, double-clic pour le
+                // modifier, poignée du texte pour le déplacer.
+                if choice(ui, self.style.arrow_label, icon(icons::TEXT))
+                    .on_hover_text(
+                        "Flèche avec texte : tapez le texte dès la flèche posée (double-clic \
+                         pour le modifier, poignée du texte pour le déplacer)",
+                    )
+                    .clicked()
+                {
+                    self.style.arrow_label = !self.style.arrow_label;
+                    changed = true;
+                }
+                ui.label(
+                    RichText::new(format!("{} poignée du milieu : courber", icons::CURVE))
+                        .color(theme::TEXT_DIM),
+                );
+            }
+            Tool::Dimension => {
+                for (style, labelled, tip) in [
+                    (
+                        ArrowStyle::Dimension,
+                        false,
+                        "Cote avec lignes de rappel (poignée du milieu : leur longueur)",
+                    ),
+                    // D44 : la cote posée, on tape son texte ; il se déplace par sa
+                    // poignée et se modifie au double-clic.
+                    (
+                        ArrowStyle::Dimension,
+                        true,
+                        "Cote avec texte : tapez la mesure dès la cote posée (double-clic \
+                         pour la modifier, poignée du texte pour le déplacer)",
+                    ),
+                    (
+                        ArrowStyle::Inward,
+                        false,
+                        "Cote par l'extérieur, avec lignes de rappel (poignée du milieu : \
+                         leur longueur)",
+                    ),
+                    (
+                        ArrowStyle::Inward,
+                        true,
+                        "Cote par l'extérieur avec texte : tapez la mesure dès la cote posée",
+                    ),
+                ] {
+                    let variant = Style {
+                        dimension: style,
+                        dim_label: labelled,
+                        ..self.style.clone()
+                    };
+                    let current = self.style.dimension_kind() == style
+                        && self.style.dim_label == labelled;
+                    if self
+                        .variant_tile(ui, Tool::Dimension, &variant, current)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        self.style.dimension = style;
+                        self.style.dim_label = labelled;
+                        changed = true;
+                    }
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{} poignée du milieu : longueur des rappels",
+                        icons::CURVE
+                    ))
+                    .color(theme::TEXT_DIM),
+                );
             }
             Tool::Rect | Tool::Ellipse => {
                 if tool == Tool::Rect
@@ -476,6 +644,17 @@ impl Editor {
         }
         if changed {
             self.style_changed();
+            // Cote sélectionnée passée à « Cote avec texte » : on tape son texte.
+            if let Some(i) = self.selected
+                && self
+                    .doc
+                    .annotations
+                    .get(i)
+                    .and_then(|a| a.dimension_label.as_ref())
+                    .is_some_and(|l| l.text.is_empty())
+            {
+                self.start_text(crate::model::Pt::default(), Some(i), super::TextKind::Label);
+            }
         }
     }
 
@@ -615,7 +794,7 @@ fn stamp_label(stamp: &str) -> String {
 }
 
 /// Lot « Aperçus et tampons » : vignette d'une variante d'option.
-const OPTION_TILE: Vec2 = vec2(34.0, 24.0);
+const OPTION_TILE: Vec2 = vec2(44.0, 30.0);
 
 /// Petit libellé de choix, à la taille des barres.
 fn word(text: &str) -> RichText {
@@ -632,6 +811,7 @@ impl Editor {
         let stroked = matches!(
             tool,
             Tool::Arrow
+                | Tool::Dimension
                 | Tool::Line
                 | Tool::Rect
                 | Tool::Ellipse
@@ -680,6 +860,14 @@ impl Editor {
             Tool::Text | Tool::Bubble => {
                 let outline = tool == Tool::Text && !self.style.boxed;
                 changed |= self.text_style_options(ui, outline);
+            }
+            // Texte d'une flèche ou d'une cote : police, gras, contour… comme un
+            // texte.
+            Tool::Arrow if self.style.arrow_label => {
+                changed |= self.text_style_options(ui, true);
+            }
+            Tool::Dimension if self.style.dim_label => {
+                changed |= self.text_style_options(ui, true);
             }
             Tool::Step => {
                 for (format, label, tip) in [

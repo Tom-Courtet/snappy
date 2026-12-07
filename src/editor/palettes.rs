@@ -364,6 +364,7 @@ impl Editor {
         let tool = tool_of(&ann.shape);
         let mut style = self.style.clone();
         style.adopt(ann);
+        style.adopt_sizes(ann, self.density);
         let list = self.tool_presets.get(&tool).cloned().unwrap_or_default();
         let assets = self.user_stamps_dir();
         let ctx = ui.ctx().clone();

@@ -228,7 +228,7 @@ fn run_capture(store: Store, mode: Mode) -> Result<()> {
         Mode::Workspace => workspace::run(store),
         Mode::Previous => match previous_region(&store, &capture, config.capture_cursor) {
             Some(img) => {
-                let path = history::save_capture(&store.captures_dir(), &img)?;
+                let path = history::save_capture(&store, &img)?;
                 // Par défaut : l'image copiée, rien d'autre.
                 after_capture::auto(store, &config, &img, &path, after_capture::Usual::Copy)
             }
@@ -239,7 +239,7 @@ fn run_capture(store: Store, mode: Mode) -> Result<()> {
             let shot = &capture.shots[capture.active];
             let (w, h) = shot.image.dimensions();
             let img = shot.region(0, 0, w, h, config.capture_cursor);
-            let path = history::save_capture(&store.captures_dir(), &img)?;
+            let path = history::save_capture(&store, &img)?;
             // Par défaut : l'image copiée, puis l'éditeur.
             after_capture::auto(
                 store,

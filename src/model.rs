@@ -167,6 +167,169 @@ pub struct DimensionEnds {
     pub tails: Option<[f32; 2]>,
 }
 
+/// Texte d'une cote (D44) : posé sur le trait, orienté comme lui (jamais à
+/// l'envers). Le trait s'interrompt dessous. Sa place est relative à la cote : il
+/// la suit quand on la déplace ou l'étire.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DimensionLabel {
+    pub text: String,
+    /// Taille de police, en pixels de l'image.
+    pub size: f32,
+    /// Centre du texte le long de la cote : 0 au premier bout, 1 au second.
+    #[serde(default = "half")]
+    pub along: f32,
+    /// Décalage du centre de part et d'autre du trait, en pixels (0 : sur le trait).
+    #[serde(default)]
+    pub across: f32,
+    /// Couleur du texte (`None` : celle de la flèche).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Rgba>,
+    /// Angle du texte par rapport à l'image, en degrés, sens horaire (`None` : le
+    /// long de la cote, comme avant).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle: Option<f32>,
+}
+
+fn half() -> f32 {
+    0.5
+}
+
+impl DimensionLabel {
+    /// Texte vide, centré sur le trait.
+    pub fn new(size: f32) -> Self {
+        Self {
+            text: String::new(),
+            size,
+            along: 0.5,
+            across: 0.0,
+            color: None,
+            angle: None,
+        }
+    }
+}
+
+/// Réglages propres à une partie d'une forme (D45, D51) ; `None` : le réglage par
+/// défaut de la partie (en général, celui de la forme).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct PartStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Rgba>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dash: Option<LineStyle>,
+    /// Opacité de la partie, de 0,1 à 1 (en plus de celle de la forme).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
+    /// Taille de la partie, en pixels : largeur d'une pointe, taille d'un texte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
+    /// Arrondi des coins (cadre d'une bulle, fond d'un texte, tampon texte).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f32>,
+}
+
+impl PartStyle {
+    /// Couleur de la partie (`fallback` si elle n'en a pas), à son opacité.
+    pub fn paint(&self, fallback: Rgba) -> Rgba {
+        let c = self.color.unwrap_or(fallback);
+        let k = self.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+        Rgba(c.0, c.1, c.2, (f32::from(c.3) * k).round() as u8)
+    }
+}
+
+/// Partie d'une forme composée, réglable à part (D51). Le corps de la forme (cadre
+/// d'une bulle, disque d'une pastille, lentille d'une loupe, contour…) garde les
+/// réglages de la forme ; [`Piece::Body`] ne porte que ce qu'ils n'ont pas
+/// (arrondi, épaisseur d'un cadre).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Piece {
+    Body,
+    /// Pointe d'une bulle ; pointe, lien ou épingle d'une pastille.
+    Pointer,
+    /// Texte d'une bulle, d'un texte sur fond, d'un tampon texte ; numéro d'une
+    /// pastille.
+    Text,
+    /// Remplissage d'un rectangle, d'une ellipse, d'un polygone ; fond d'un tampon
+    /// texte.
+    Fill,
+    /// Loupe : repère sur la zone grossie.
+    Source,
+    /// Loupe : trait entre le repère et la lentille.
+    Link,
+    /// Bulle et pastille : contour, réglé à part du remplissage (aucun par défaut
+    /// sur une bulle, liseré contrasté sur une pastille).
+    Outline,
+}
+
+/// Place du texte d'une cote : centre, angle (radians, lisible), largeur et hauteur.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LabelBox {
+    pub center: Pt,
+    pub angle: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl LabelBox {
+    /// Poignée de rotation : au-dessus du texte (côté haut du texte tourné).
+    pub fn knob(&self) -> Pt {
+        let gap = (self.height * 0.6).max(14.0);
+        let (s, c) = self.angle.sin_cos();
+        let up = self.height / 2.0 + gap;
+        Pt::new(self.center.x + up * s, self.center.y - up * c)
+    }
+
+    /// Coins du texte tourné.
+    pub fn corners(&self) -> [Pt; 4] {
+        let (s, c) = self.angle.sin_cos();
+        let (hw, hh) = (self.width / 2.0, self.height / 2.0);
+        [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+            .map(|(x, y)| Pt::new(self.center.x + x * c - y * s, self.center.y + x * s + y * c))
+    }
+
+    /// Coin haut gauche du texte avant rotation (autour du centre).
+    pub fn top_left(&self) -> Pt {
+        self.center.offset(-self.width / 2.0, -self.height / 2.0)
+    }
+
+    /// `p` est-il sur le texte (à `tolerance` près) ?
+    pub fn contains(&self, p: Pt, tolerance: f32) -> bool {
+        let (s, c) = self.angle.sin_cos();
+        let (dx, dy) = (p.x - self.center.x, p.y - self.center.y);
+        let (x, y) = (dx * c + dy * s, -dx * s + dy * c);
+        x.abs() <= self.width / 2.0 + tolerance && y.abs() <= self.height / 2.0 + tolerance
+    }
+}
+
+/// Angle en degrés (sens horaire, ramené dans ]-180, 180]) qui place la poignée de
+/// rotation d'un texte centré en `center` au point `p`.
+pub fn knob_angle(center: Pt, p: Pt) -> f32 {
+    let a = (p.y - center.y).atan2(p.x - center.x).to_degrees() + 90.0;
+    normalize_degrees(a)
+}
+
+/// Angle ramené dans ]-180, 180].
+pub fn normalize_degrees(a: f32) -> f32 {
+    let a = a.rem_euclid(360.0);
+    if a > 180.0 { a - 360.0 } else { a }
+}
+
+/// Angle d'une cote, ramené pour que son texte se lise (jamais à l'envers) ; une
+/// cote verticale se lit de bas en haut, comme sur un plan.
+pub fn readable_angle(from: Pt, to: Pt) -> f32 {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let a = (to.y - from.y).atan2(to.x - from.x);
+    if a > FRAC_PI_2 - 1e-4 {
+        a - PI
+    } else if a < -FRAC_PI_2 - 1e-4 {
+        a + PI
+    } else {
+        a
+    }
+}
+
 /// Géométrie d'une cote : trait, lignes de rappel et poignées.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Dimension {
@@ -253,6 +416,54 @@ impl Dimension {
     pub fn middle(&self) -> Pt {
         let m = self.from.lerp(self.to, 0.5);
         self.at(m, 0.0, (self.reach[0] + self.reach[1]) / 2.0)
+    }
+
+    /// Longueur de la cote (entre ses deux bouts).
+    pub fn length(&self) -> f32 {
+        self.from.dist(self.to)
+    }
+
+    /// Centre du texte `label` (voir [`DimensionLabel`]).
+    pub fn label_center(&self, label: &DimensionLabel) -> Pt {
+        self.at(self.from, label.along * self.length(), label.across)
+    }
+
+    /// Réglages du texte (`along`, `across`) qui mettent son centre en `p`.
+    pub fn label_toward(&self, p: Pt) -> (f32, f32) {
+        let (ux, uy) = self.dir();
+        let (nx, ny) = dimension_normal(self.from, self.to);
+        let (dx, dy) = (p.x - self.from.x, p.y - self.from.y);
+        let along = (dx * ux + dy * uy) / self.length().max(1e-3);
+        (along, dx * nx + dy * ny)
+    }
+
+    /// Distance de `p` au premier bout, mesurée le long de la cote.
+    fn along_of(&self, p: Pt) -> f32 {
+        let (ux, uy) = self.dir();
+        (p.x - self.from.x) * ux + (p.y - self.from.y) * uy
+    }
+
+    /// Morceaux du segment `[a, b]` (sur la droite de la cote) hors de l'intervalle
+    /// `gap` (distances depuis le premier bout) : le trait coupé sous le texte.
+    pub fn cut(&self, a: Pt, b: Pt, gap: Option<(f32, f32)>) -> Vec<[Pt; 2]> {
+        let Some((g0, g1)) = gap else {
+            return vec![[a, b]];
+        };
+        let (sa, sb) = (self.along_of(a), self.along_of(b));
+        let (lo, hi, pa, pb) = if sa <= sb {
+            (sa, sb, a, b)
+        } else {
+            (sb, sa, b, a)
+        };
+        let point = |s: f32| pa.lerp(pb, ((s - lo) / (hi - lo).max(1e-3)).clamp(0.0, 1.0));
+        let mut pieces = Vec::new();
+        if g0 > lo {
+            pieces.push([pa, point(g0.min(hi))]);
+        }
+        if g1 < hi {
+            pieces.push([point(g1.max(lo)), pb]);
+        }
+        pieces
     }
 
     /// Poignées : les deux bouts, le milieu, le bout de chaque ligne de rappel et,
@@ -493,6 +704,32 @@ pub struct Annotation {
     /// pour y tenir. `None` : une ligne par ligne tapée, comme avant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_width: Option<f32>,
+    /// Cotes : texte posé sur le trait (D44). `None` : cote sans texte, comme avant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension_label: Option<DimensionLabel>,
+    /// Cotes : couleur, épaisseur et type de trait des lignes de rappel (D45). Par
+    /// défaut, ceux de la flèche (rappels fins et pleins, comme avant).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub extension_style: PartStyle,
+    /// Cotes : réglages propres à la seconde ligne de rappel (celle du second bout).
+    /// `None` : comme la première ([`Self::extension_style`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_end: Option<PartStyle>,
+    /// Textes : rotation autour du centre, en degrés, sens horaire. 0 : droit, comme
+    /// avant.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub rotation: f32,
+    /// Formes composées : réglages de leurs parties (D51). Vide : le dessin d'avant.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pieces: std::collections::BTreeMap<Piece, PartStyle>,
+    /// Bulle et pastille : taille choisie à la main, en pixels de l'image (largeur
+    /// et hauteur du cadre d'une bulle, jamais plus petit que son texte ; diamètre
+    /// d'une pastille). `None` : la taille suit le texte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_size: Option<(f32, f32)>,
+    /// Bulle : forme de sa pointe (pointe pleine, lien terminé par un point, flèche).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub bubble_tail: StepTail,
 }
 
 impl Annotation {
@@ -514,7 +751,405 @@ impl Annotation {
             text_color: None,
             fill_level: 0.0,
             text_width: None,
+            dimension_label: None,
+            extension_style: PartStyle::default(),
+            extension_end: None,
+            rotation: 0.0,
+            pieces: std::collections::BTreeMap::new(),
+            box_size: None,
+            bubble_tail: StepTail::Pointer,
         }
+    }
+
+    /// Cadre d'une bulle à la taille de son texte (sans la taille choisie).
+    fn bubble_auto(&self, text_size: &impl TextSize) -> Option<Bounds> {
+        let Shape::Bubble { at, text, size, .. } = &self.shape else {
+            return None;
+        };
+        Some(bubble_box(
+            *at,
+            text,
+            *size,
+            &crate::fonts::styled(&self.text_style, text_size),
+        ))
+    }
+
+    /// Cadre d'une bulle : autour du texte, ou à la taille choisie à la main
+    /// ([`Self::box_size`]), centré sur le texte et jamais plus petit que lui.
+    pub fn bubble_frame(&self, text_size: impl TextSize) -> Option<Bounds> {
+        let auto = self.bubble_auto(&text_size)?;
+        Some(match self.box_size {
+            Some((w, h)) => {
+                // Sur chaque axe : la taille choisie si elle dépasse celle du texte.
+                let c = auto.center();
+                let (mut b, (hw, hh)) = (auto, (w / 2.0, h / 2.0));
+                if w > auto.width() {
+                    (b.min.x, b.max.x) = (c.x - hw, c.x + hw);
+                }
+                if h > auto.height() {
+                    (b.min.y, b.max.y) = (c.y - hh, c.y + hh);
+                }
+                b
+            }
+            None => auto,
+        })
+    }
+
+    /// Pastille : rayon du disque et taille du numéro. Sans taille choisie, le
+    /// disque grandit pour tenir son numéro (long, ou agrandi dans ses options) ;
+    /// à la taille choisie, c'est le numéro qui se réduit pour tenir (sauf taille
+    /// de numéro choisie).
+    pub fn step_metrics(&self, text_size: impl TextSize) -> Option<(f32, f32)> {
+        let Shape::Step { number, .. } = &self.shape else {
+            return None;
+        };
+        let label = step_label(*number, self.step_format);
+        let custom = self.piece(Piece::Text).size;
+        // Le numéro tient dans 1,6 rayon, en largeur comme en hauteur.
+        const FIT: f32 = 1.6;
+        Some(match self.box_size {
+            None => {
+                let base = step_radius(self.width);
+                let size = custom.unwrap_or(base * 1.15);
+                let (tw, th) = text_size(&label, size);
+                (base.max(tw.max(th) / FIT), size)
+            }
+            Some((d, _)) => {
+                let r = (d / 2.0).max(2.0);
+                let mut size = custom.unwrap_or(r * 1.15);
+                if custom.is_none() {
+                    let (tw, th) = text_size(&label, size);
+                    let k = (r * FIT / tw.max(1e-3)).min(r * FIT / th.max(1e-3));
+                    if k < 1.0 {
+                        size *= k;
+                    }
+                }
+                (r, size)
+            }
+        })
+    }
+
+    /// Parties réglables à part de cette forme (sans le corps), dans l'ordre des
+    /// carrés. Vide : une forme d'un seul tenant.
+    pub fn piece_list(&self) -> Vec<Piece> {
+        match &self.shape {
+            Shape::Bubble { .. } if self.bubble == BubbleKind::Tail => {
+                vec![Piece::Outline, Piece::Pointer, Piece::Text]
+            }
+            Shape::Bubble { .. } => vec![Piece::Outline, Piece::Text],
+            Shape::Step { tail, .. } => {
+                let pointer = match self.step_tail {
+                    StepTail::Pin => true,
+                    StepTail::Hidden => false,
+                    _ => tail.is_some(),
+                };
+                if pointer {
+                    vec![Piece::Outline, Piece::Pointer, Piece::Text]
+                } else {
+                    vec![Piece::Outline, Piece::Text]
+                }
+            }
+            Shape::Magnifier {
+                source,
+                radius,
+                at,
+                zoom,
+            } => {
+                if source.dist(*at) > radius + radius * zoom {
+                    vec![Piece::Source, Piece::Link]
+                } else {
+                    vec![Piece::Source]
+                }
+            }
+            Shape::Rect { .. } | Shape::Ellipse { .. } | Shape::Polygon { .. } => vec![Piece::Fill],
+            Shape::Text { boxed: true, .. } => vec![Piece::Text],
+            Shape::Label { .. } => vec![Piece::Text, Piece::Fill],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Réglages de la partie `p` (vides si elle n'en a pas).
+    pub fn piece(&self, p: Piece) -> PartStyle {
+        self.pieces.get(&p).copied().unwrap_or_default()
+    }
+
+    /// Réglages modifiables de la partie `p`. Une partie revenue à ses défauts est
+    /// retirée par [`Self::tidy_pieces`].
+    pub fn piece_mut(&mut self, p: Piece) -> &mut PartStyle {
+        self.pieces.entry(p).or_default()
+    }
+
+    /// Retire les parties sans réglage propre (le fichier reste celui d'avant).
+    pub fn tidy_pieces(&mut self) {
+        self.pieces.retain(|_, s| *s != PartStyle::default());
+    }
+
+    /// Point près duquel se pose le carré des options de la partie `p`.
+    pub fn piece_anchor(&self, p: Piece, text_size: impl TextSize) -> Option<Pt> {
+        let b = self.bounds(&text_size);
+        match (&self.shape, p) {
+            (Shape::Bubble { tail, .. }, _) => {
+                let bb = self.bubble_frame(&text_size)?;
+                match p {
+                    Piece::Pointer => Some(bb.center().lerp(*tail, 0.6)),
+                    Piece::Outline => Some(Pt::new(bb.center().x, bb.min.y)),
+                    _ => Some(Pt::new(bb.min.x, bb.max.y)),
+                }
+            }
+            (Shape::Step { at, tail, .. }, Piece::Pointer) => {
+                let (r, _) = self.step_metrics(&text_size)?;
+                let tip = if self.step_tail == StepTail::Pin {
+                    pin_tip(*at, r)
+                } else {
+                    (*tail)?
+                };
+                Some(at.lerp(tip, 0.7))
+            }
+            (Shape::Step { at, .. }, Piece::Outline) => {
+                let (r, _) = self.step_metrics(&text_size)?;
+                Some(at.offset(-r * 0.8, -r * 0.8))
+            }
+            (Shape::Step { at, .. }, _) => {
+                let (r, _) = self.step_metrics(&text_size)?;
+                Some(at.offset(r * 0.8, r * 0.8))
+            }
+            (Shape::Magnifier { source, radius, .. }, Piece::Source) => {
+                Some(source.offset(radius * 0.8, -radius * 0.8))
+            }
+            (
+                Shape::Magnifier {
+                    source,
+                    radius,
+                    at,
+                    zoom,
+                },
+                _,
+            ) => {
+                let (a, z) = (source.dist(*at).max(1e-3), radius * zoom);
+                let t = (radius + (a - radius - z) / 2.0) / a;
+                Some(source.lerp(*at, t))
+            }
+            (Shape::Label { .. }, Piece::Fill) => Some(Pt::new(b.max.x, b.max.y)),
+            (_, Piece::Fill) => Some(b.center()),
+            (_, _) => Some(Pt::new(b.min.x, b.max.y)),
+        }
+    }
+
+    /// Nom du corps d'une forme composée (son carré principal) et d'une partie.
+    pub fn piece_name(&self, p: Option<Piece>) -> &'static str {
+        match (&self.shape, p) {
+            (Shape::Bubble { .. }, None) => "Cadre",
+            (Shape::Step { .. }, None) => "Disque",
+            (Shape::Magnifier { .. }, None) => "Lentille",
+            (Shape::Text { .. }, None) => "Fond",
+            (Shape::Label { .. }, None) => "Cadre",
+            (_, None) => "Contour",
+            (Shape::Step { .. }, Some(Piece::Text)) => "Numéro",
+            (Shape::Step { .. }, Some(Piece::Pointer)) => match self.step_tail {
+                StepTail::Line | StepTail::Arrow => "Lien",
+                StepTail::Pin => "Épingle",
+                _ => "Pointe",
+            },
+            (Shape::Label { .. }, Some(Piece::Fill)) => "Fond",
+            (Shape::Bubble { .. }, Some(Piece::Pointer)) => match self.bubble_tail {
+                StepTail::Line | StepTail::Arrow => "Lien",
+                _ => "Pointe",
+            },
+            (_, Some(Piece::Outline)) => "Contour",
+            (_, Some(Piece::Pointer)) => "Pointe",
+            (_, Some(Piece::Text)) => "Texte",
+            (_, Some(Piece::Fill)) => "Remplissage",
+            (_, Some(Piece::Source)) => "Repère",
+            (_, Some(Piece::Link)) => "Liaison",
+            (_, Some(Piece::Body)) => "Forme",
+        }
+    }
+
+    /// Géométrie d'une cote et son style (`None` : pas une cote).
+    pub fn dimension(&self) -> Option<(Dimension, ArrowStyle)> {
+        match &self.shape {
+            Shape::Arrow {
+                from,
+                to,
+                style,
+                bend,
+                ends,
+            } if style.is_dimension() => {
+                Some((Dimension::new(*from, *to, *bend, *ends, self.width), *style))
+            }
+            _ => None,
+        }
+    }
+
+    /// Droite qui porte le texte d'une flèche : celle de la cote, ou la corde d'une
+    /// autre flèche (de `from` à `to`). `None` : pas une flèche.
+    pub fn label_line(&self) -> Option<Dimension> {
+        match &self.shape {
+            Shape::Arrow {
+                from,
+                to,
+                style,
+                bend,
+                ends,
+            } => {
+                let bend = if style.is_dimension() { *bend } else { None };
+                Some(Dimension::new(*from, *to, bend, *ends, self.width))
+            }
+            _ => None,
+        }
+    }
+
+    /// Texte d'une flèche (cote ou non), posé (`None` : pas de texte, ou texte vide).
+    pub fn label_box(&self, text_size: impl TextSize) -> Option<LabelBox> {
+        let label = self
+            .dimension_label
+            .as_ref()
+            .filter(|l| !l.text.trim().is_empty())?;
+        let d = self.label_line()?;
+        let measure = crate::fonts::styled(&self.text_style, &text_size);
+        let (width, height) = measure(&label.text, label.size);
+        Some(LabelBox {
+            center: d.label_center(label),
+            angle: label
+                .angle
+                .map_or_else(|| readable_angle(d.from, d.to), f32::to_radians),
+            width,
+            height,
+        })
+    }
+
+    /// Bloc d'un texte ([`Shape::Text`]) comme une boîte tournée autour de son
+    /// centre (angle [`Self::rotation`]).
+    pub fn text_turn(&self, text_size: impl TextSize) -> Option<LabelBox> {
+        let Shape::Text { .. } = self.shape else {
+            return None;
+        };
+        let b = self.text_plain_box(&text_size)?;
+        Some(LabelBox {
+            center: b.center(),
+            angle: self.rotation.to_radians(),
+            width: b.width(),
+            height: b.height(),
+        })
+    }
+
+    /// Cadre d'un texte avant rotation (fond compris s'il en a un).
+    fn text_plain_box(&self, text_size: impl TextSize) -> Option<Bounds> {
+        let Shape::Text {
+            at,
+            text,
+            size,
+            boxed,
+        } = &self.shape
+        else {
+            return None;
+        };
+        let measure = crate::fonts::styled(&self.text_style, &text_size);
+        let (w, h) = self.text_block(text, *size, &measure);
+        let (px, py) = if *boxed {
+            text_padding(*size)
+        } else {
+            (0.0, 0.0)
+        };
+        Some(Bounds {
+            min: at.offset(-px, -py),
+            max: at.offset(w + px, h + py),
+        })
+    }
+
+    /// Texte tourné ?
+    pub fn is_turned(&self) -> bool {
+        matches!(self.shape, Shape::Text { .. }) && self.rotation != 0.0
+    }
+
+    /// La poignée `index` fait-elle tourner un texte (celui d'une cote compris) ?
+    pub fn is_rotation_handle(&self, index: usize) -> bool {
+        match &self.shape {
+            Shape::Text { .. } => index == 0,
+            Shape::Arrow { .. } if self.labelled().is_some() => index + 1 == self.handles().len(),
+            _ => false,
+        }
+    }
+
+    /// Arrondit la rotation tirée par la poignée `index` au multiple de `step` degrés.
+    pub fn snap_rotation(&mut self, index: usize, step: f32) {
+        if !self.is_rotation_handle(index) {
+            return;
+        }
+        let snap = |a: f32| normalize_degrees((a / step).round() * step);
+        match &mut self.shape {
+            Shape::Text { .. } => self.rotation = snap(self.rotation),
+            _ => {
+                if let Some(l) = &mut self.dimension_label {
+                    l.angle = l.angle.map(snap);
+                }
+            }
+        }
+    }
+
+    /// Partie du trait d'une cote coupée sous son texte (distances depuis le premier
+    /// bout), quand le texte est posé dessus.
+    pub fn label_gap(&self, text_size: impl TextSize) -> Option<(f32, f32)> {
+        let b = self.label_box(text_size)?;
+        let label = self.dimension_label.as_ref()?;
+        let d = self.label_line()?;
+        // Demi-étendue du texte (tourné ou non) le long du trait et en travers.
+        let delta = b.angle - (d.to.y - d.from.y).atan2(d.to.x - d.from.x);
+        let (s, c) = delta.sin_cos();
+        let (hw, hh) = (b.width / 2.0, b.height / 2.0);
+        let along = (hw * c).abs() + (hh * s).abs();
+        let across = (hw * s).abs() + (hh * c).abs();
+        if label.across.abs() > across + self.width / 2.0 {
+            return None;
+        }
+        let at = label.along * d.length();
+        let pad = label.size * 0.3;
+        Some((at - along - pad, at + along + pad))
+    }
+
+    /// Couleur, épaisseur et type de trait des lignes de rappel d'une cote.
+    pub fn extension_paint(&self, side: usize) -> (Rgba, f32, LineStyle) {
+        let s = self.extension_part(side);
+        (
+            s.color.unwrap_or(self.color),
+            s.width.unwrap_or((self.width * 0.5).max(1.0)),
+            s.dash.unwrap_or(LineStyle::Solid),
+        )
+    }
+
+    /// Réglages de la ligne de rappel `side` (0 : premier bout, 1 : second).
+    pub fn extension_part(&self, side: usize) -> PartStyle {
+        match (side, self.extension_end) {
+            (1, Some(end)) => end,
+            _ => self.extension_style,
+        }
+    }
+
+    /// Réglages modifiables de la ligne de rappel `side` seule : l'autre garde les
+    /// siens.
+    pub fn extension_part_mut(&mut self, side: usize) -> &mut PartStyle {
+        let shared = self.extension_style;
+        let end = self.extension_end.get_or_insert(shared);
+        if side == 1 {
+            end
+        } else {
+            &mut self.extension_style
+        }
+    }
+
+    /// Texte non vide d'une flèche (cote ou non).
+    pub fn labelled(&self) -> Option<&DimensionLabel> {
+        self.dimension_label
+            .as_ref()
+            .filter(|l| !l.text.trim().is_empty() && self.label_line().is_some())
+    }
+
+    /// Couleur du texte d'une cote.
+    pub fn label_color(&self) -> Rgba {
+        self.dimension_label
+            .as_ref()
+            .and_then(|l| l.color)
+            .unwrap_or(self.color)
     }
 
     /// Texte d'un [`Shape::Text`] tel qu'affiché : avec les retours à la ligne
@@ -758,8 +1393,8 @@ pub fn step_label(n: u32, format: StepFormat) -> String {
 }
 
 /// Pointe d'une pastille en épingle.
-pub fn pin_tip(at: Pt, width: f32) -> Pt {
-    at.offset(0.0, step_radius(width) * 1.9)
+pub fn pin_tip(at: Pt, radius: f32) -> Pt {
+    at.offset(0.0, radius * 1.9)
 }
 
 /// Cadre d'un tampon texte centré sur `at`.
@@ -964,8 +1599,8 @@ pub fn arrow_points(from: Pt, to: Pt, bend: Option<Pt>) -> Vec<Pt> {
 }
 
 /// Position par défaut de la poignée de pointe d'une pastille sans pointe.
-pub fn step_tail_handle(at: Pt, width: f32) -> Pt {
-    let r = step_radius(width) * 1.6;
+pub fn step_tail_handle(at: Pt, radius: f32) -> Pt {
+    let r = radius * 1.6;
     at.offset(r, r)
 }
 
@@ -1043,10 +1678,22 @@ impl Annotation {
                     [*from, *to]
                 };
                 let [e1, e2] = d.extensions();
-                Bounds::from_points([a, b, e1[0], e1[1], e2[0], e2[1]]).unwrap_or(r(a, b))
+                let label = self.label_box(&text_size).map(|l| l.corners());
+                Bounds::from_points(
+                    [a, b, e1[0], e1[1], e2[0], e2[1]]
+                        .into_iter()
+                        .chain(label.into_iter().flatten()),
+                )
+                .unwrap_or(r(a, b))
             }
             Shape::Arrow { from, to, bend, .. } => {
-                Bounds::from_points(arrow_points(*from, *to, *bend)).unwrap_or(r(*from, *to))
+                let label = self.label_box(&text_size).map(|l| l.corners());
+                Bounds::from_points(
+                    arrow_points(*from, *to, *bend)
+                        .into_iter()
+                        .chain(label.into_iter().flatten()),
+                )
+                .unwrap_or(r(*from, *to))
             }
             Shape::Line { from, to } => r(*from, *to),
             Shape::Rect { a, b, .. }
@@ -1061,36 +1708,17 @@ impl Annotation {
                     max: Pt::default(),
                 })
             }
-            Shape::Text {
-                at,
-                text,
-                size,
-                boxed,
-            } => {
-                let measure = crate::fonts::styled(&self.text_style, &text_size);
-                let (w, h) = self.text_block(text, *size, &measure);
-                let (px, py) = if *boxed {
-                    text_padding(*size)
-                } else {
-                    (0.0, 0.0)
-                };
-                Bounds {
-                    min: at.offset(-px, -py),
-                    max: at.offset(w + px, h + py),
+            Shape::Text { at, .. } => {
+                let plain = self.text_plain_box(&text_size).unwrap_or(r(*at, *at));
+                match self.text_turn(&text_size) {
+                    Some(turn) if self.rotation != 0.0 => {
+                        Bounds::from_points(turn.corners()).unwrap_or(plain)
+                    }
+                    _ => plain,
                 }
             }
-            Shape::Bubble {
-                at,
-                text,
-                size,
-                tail,
-            } => {
-                let b = bubble_box(
-                    *at,
-                    text,
-                    *size,
-                    &crate::fonts::styled(&self.text_style, &text_size),
-                );
+            Shape::Bubble { at, tail, .. } => {
+                let b = self.bubble_frame(&text_size).unwrap_or(r(*at, *at));
                 if self.bubble == BubbleKind::Tail {
                     b.union(r(*tail, *tail))
                 } else {
@@ -1098,14 +1726,14 @@ impl Annotation {
                 }
             }
             Shape::Step { at, tail, .. } => {
-                let rad = step_radius(self.width);
+                let rad = self.step_metrics(&text_size).map_or(0.0, |m| m.0);
                 let b = Bounds {
                     min: at.offset(-rad, -rad),
                     max: at.offset(rad, rad),
                 };
                 match (self.step_tail, tail) {
                     (StepTail::Pin, _) => {
-                        let tip = pin_tip(*at, self.width);
+                        let tip = pin_tip(*at, rad);
                         b.union(r(tip, tip))
                     }
                     (StepTail::Hidden, _) | (_, None) => b,
@@ -1167,7 +1795,10 @@ impl Annotation {
                     && d.extensions()
                         .iter()
                         .any(|[a, b]| dist_to_segment(p, *a, *b) <= tolerance + 1.0);
-                dist_to_polyline(p, &line) <= reach + extra || on_extension
+                let on_label = self
+                    .label_box(&text_size)
+                    .is_some_and(|l| l.contains(p, tolerance));
+                dist_to_polyline(p, &line) <= reach + extra || on_extension || on_label
             }
             Shape::Line { from, to } => dist_to_segment(p, *from, *to) <= reach,
             Shape::Pen { points } => dist_to_polyline(p, points) <= reach,
@@ -1193,27 +1824,20 @@ impl Annotation {
                 }
             }
             Shape::Step { at, tail, .. } => {
+                let rad = self.step_metrics(&text_size).map_or(0.0, |m| m.0);
                 let tail = match self.step_tail {
-                    StepTail::Pin => Some(pin_tip(*at, self.width)),
+                    StepTail::Pin => Some(pin_tip(*at, rad)),
                     StepTail::Hidden => None,
                     _ => *tail,
                 };
-                p.dist(*at) <= step_radius(self.width) + tolerance
+                p.dist(*at) <= rad + tolerance
                     || tail
                         .is_some_and(|t| dist_to_segment(p, *at, t) <= reach.max(tolerance * 2.0))
             }
-            Shape::Bubble {
-                at,
-                text,
-                size,
-                tail,
-            } => {
-                let b = bubble_box(
-                    *at,
-                    text,
-                    *size,
-                    &crate::fonts::styled(&self.text_style, &text_size),
-                );
+            Shape::Bubble { at, tail, .. } => {
+                let b = self
+                    .bubble_frame(&text_size)
+                    .unwrap_or(Bounds::from_corners(*at, *at));
                 b.expand(tolerance).contains(p)
                     || (self.bubble == BubbleKind::Tail
                         && dist_to_segment(p, b.center(), *tail) <= tolerance * 2.0)
@@ -1241,7 +1865,10 @@ impl Annotation {
             | Shape::Pixelate { .. }
             | Shape::Blur { .. }
             | Shape::Text { .. }
-            | Shape::Stamp { .. } => self.bounds(text_size).expand(tolerance).contains(p),
+            | Shape::Stamp { .. } => match self.text_turn(&text_size) {
+                Some(turn) if self.is_turned() => turn.contains(p, tolerance),
+                _ => self.bounds(text_size).expand(tolerance).contains(p),
+            },
         }
     }
 
@@ -1303,10 +1930,28 @@ impl Annotation {
                 bend,
                 style,
                 ends,
-            } if style.is_dimension() => Dimension::new(*from, *to, *bend, *ends, self.width)
-                .handles(*style == ArrowStyle::Inward),
+            } if style.is_dimension() => {
+                let d = Dimension::new(*from, *to, *bend, *ends, self.width);
+                let mut h = d.handles(*style == ArrowStyle::Inward);
+                // Le texte : sa poignée, puis celle de sa rotation, en dernier.
+                if let Some(label) = self.labelled() {
+                    h.push(d.label_center(label));
+                    if let Some(b) = self.label_box(crate::render::text_size) {
+                        h.push(b.knob());
+                    }
+                }
+                h
+            }
             Shape::Arrow { from, to, bend, .. } => {
-                vec![*from, *to, bend.unwrap_or_else(|| from.lerp(*to, 0.5))]
+                let mut h = vec![*from, *to, bend.unwrap_or_else(|| from.lerp(*to, 0.5))];
+                // Texte de la flèche : sa poignée, puis celle de sa rotation.
+                if let (Some(label), Some(d)) = (self.labelled(), self.label_line()) {
+                    h.push(d.label_center(label));
+                    if let Some(b) = self.label_box(crate::render::text_size) {
+                        h.push(b.knob());
+                    }
+                }
+                h
             }
             Shape::Line { from, to } => vec![*from, *to],
             Shape::Rect { a, b, .. }
@@ -1315,13 +1960,28 @@ impl Annotation {
             | Shape::Spotlight { a, b }
             | Shape::Pixelate { a, b }
             | Shape::Blur { a, b } => Bounds::from_corners(*a, *b).corners().to_vec(),
-            Shape::Bubble { tail, .. } if self.bubble == BubbleKind::Tail => vec![*tail],
-            Shape::Bubble { .. } => Vec::new(),
-            Shape::Step { .. } if matches!(self.step_tail, StepTail::Pin | StepTail::Hidden) => {
-                Vec::new()
+            // Bulle et pastille : la dernière poignée change leur taille.
+            Shape::Bubble { tail, .. } => {
+                let mut handles = if self.bubble == BubbleKind::Tail {
+                    vec![*tail]
+                } else {
+                    Vec::new()
+                };
+                handles.extend(self.bubble_frame(crate::render::text_size).map(|b| b.max));
+                handles
             }
             Shape::Step { at, tail, .. } => {
-                vec![tail.unwrap_or_else(|| step_tail_handle(*at, self.width))]
+                let r = self
+                    .step_metrics(crate::render::text_size)
+                    .map_or(0.0, |m| m.0);
+                let mut handles = if matches!(self.step_tail, StepTail::Pin | StepTail::Hidden) {
+                    Vec::new()
+                } else {
+                    vec![tail.unwrap_or_else(|| step_tail_handle(*at, r))]
+                };
+                let k = std::f32::consts::FRAC_1_SQRT_2;
+                handles.push(at.offset(-r * k, r * k));
+                handles
             }
             Shape::Polygon { points, .. } => points.clone(),
             Shape::Bracket { a, b, .. } | Shape::Image { a, b, .. } => {
@@ -1334,13 +1994,49 @@ impl Annotation {
                 at,
                 zoom,
             } => vec![*source, *at, at.offset(radius * zoom, 0.0)],
-            Shape::Pen { .. } | Shape::Text { .. } | Shape::Stamp { .. } => Vec::new(),
+            // Texte : la poignée de rotation.
+            Shape::Text { .. } => self
+                .text_turn(crate::render::text_size)
+                .map(|t| vec![t.knob()])
+                .unwrap_or_default(),
+            Shape::Pen { .. } | Shape::Stamp { .. } => Vec::new(),
+        }
+    }
+
+    /// Bulle et pastille : taille choisie à la main, d'après la poignée de taille
+    /// posée en `p` (la bulle grandit autour de son texte, la pastille autour de son
+    /// centre).
+    pub fn resize_to(&mut self, p: Pt) {
+        match &self.shape {
+            Shape::Bubble { .. } => {
+                if let Some(auto) = self.bubble_auto(&crate::render::text_size) {
+                    let c = auto.center();
+                    let w = (2.0 * (p.x - c.x).abs()).max(auto.width());
+                    let h = (2.0 * (p.y - c.y).abs()).max(auto.height());
+                    self.box_size = Some((w, h));
+                }
+            }
+            Shape::Step { at, .. } => {
+                let d = (2.0 * p.dist(*at)).max(8.0);
+                self.box_size = Some((d, d));
+            }
+            _ => {}
         }
     }
 
     /// Déplace la poignée `index` (voir [`Self::handles`]) au point `p`.
     pub fn move_handle(&mut self, index: usize, p: Pt) {
         let width = self.width;
+        // Bulle et pastille : la dernière poignée règle la taille à la main.
+        if matches!(self.shape, Shape::Bubble { .. } | Shape::Step { .. })
+            && index + 1 == self.handles().len()
+        {
+            self.resize_to(p);
+            return;
+        }
+        let step_r = self
+            .step_metrics(crate::render::text_size)
+            .map_or(0.0, |m| m.0);
         match &mut self.shape {
             Shape::Arrow {
                 from,
@@ -1348,8 +2044,31 @@ impl Annotation {
                 bend,
                 style,
                 ends,
-            } if style.is_dimension() => Dimension::new(*from, *to, *bend, *ends, width)
-                .move_handle(index, p, (from, to), bend, ends),
+            } if style.is_dimension() => {
+                let d = Dimension::new(*from, *to, *bend, *ends, width);
+                let label_handle = d.handles(*style == ArrowStyle::Inward).len();
+                match &mut self.dimension_label {
+                    Some(label) if index == label_handle && !label.text.trim().is_empty() => {
+                        (label.along, label.across) = d.label_toward(p);
+                    }
+                    Some(label) if index == label_handle + 1 && !label.text.trim().is_empty() => {
+                        label.angle = Some(knob_angle(d.label_center(label), p));
+                    }
+                    _ => d.move_handle(index, p, (from, to), bend, ends),
+                }
+            }
+            Shape::Arrow { from, to, bend, .. } if index >= 3 => {
+                // Texte de la flèche : 3 le déplace, 4 le tourne.
+                let d = Dimension::new(*from, *to, None, DimensionEnds::default(), width);
+                if let Some(label) = &mut self.dimension_label {
+                    let _ = bend;
+                    if index == 3 {
+                        (label.along, label.across) = d.label_toward(p);
+                    } else {
+                        label.angle = Some(knob_angle(d.label_center(label), p));
+                    }
+                }
+            }
             Shape::Arrow { from, to, bend, .. } => match index {
                 0 => *from = p,
                 1 => *to = p,
@@ -1380,7 +2099,7 @@ impl Annotation {
             Shape::Bubble { tail, .. } => *tail = p,
             Shape::Step { at, tail, .. } => {
                 // Ramenée dans la pastille : plus de pointe.
-                let inside = p.dist(*at) <= step_radius(self.width);
+                let inside = p.dist(*at) <= step_r;
                 *tail = (!inside).then_some(p);
             }
             Shape::Magnifier {
@@ -1408,7 +2127,12 @@ impl Annotation {
                 *a = corners[(index + 2) % 4];
                 *b = keep_ratio(*a, p, *ratio);
             }
-            Shape::Pen { .. } | Shape::Text { .. } | Shape::Stamp { .. } | Shape::Label { .. } => {}
+            Shape::Text { .. } => {
+                if let Some(t) = self.text_turn(crate::render::text_size) {
+                    self.rotation = knob_angle(t.center, p);
+                }
+            }
+            Shape::Pen { .. } | Shape::Stamp { .. } | Shape::Label { .. } => {}
         }
     }
 
@@ -1536,6 +2260,10 @@ impl Annotation {
     /// Cadre à 8 poignées de la forme, `None` si elle se règle par ses propres points
     /// (flèches, lignes, polygones, bulles, pastilles, loupes).
     pub fn frame(&self, text_size: impl TextSize) -> Option<Bounds> {
+        // Texte tourné : pas de cadre à étirer (il tourne par sa poignée).
+        if self.is_turned() {
+            return None;
+        }
         match &self.shape {
             Shape::Rect { .. }
             | Shape::Ellipse { .. }
@@ -1588,9 +2316,17 @@ impl Annotation {
                 map(b);
             }
             Shape::Pen { points } => points.iter_mut().for_each(map),
-            Shape::Text { at, size, .. }
-            | Shape::Stamp { at, size, .. }
-            | Shape::Label { at, size, .. } => {
+            Shape::Text { at, size, .. } => {
+                map(at);
+                let before = *size;
+                *size = (*size * sy).max(2.0);
+                // Largeur réglée : elle suit, le texte passe à la ligne aux mêmes
+                // endroits.
+                if let Some(w) = &mut self.text_width {
+                    *w *= *size / before.max(0.01);
+                }
+            }
+            Shape::Stamp { at, size, .. } | Shape::Label { at, size, .. } => {
                 map(at);
                 *size = (*size * sy).max(2.0);
             }
@@ -1770,6 +2506,29 @@ mod tests {
         Annotation::new(shape, PALETTE[0].0, 4.0)
     }
 
+    #[test]
+    fn plain_arrows_carry_a_movable_text() {
+        let measure = |t: &str, s: f32| (t.chars().count() as f32 * s * 0.5, s);
+        let mut a = ann(arrow(Pt::new(0.0, 0.0), Pt::new(200.0, 0.0)));
+        assert_eq!(a.handles().len(), 3);
+        let mut label = DimensionLabel::new(20.0);
+        label.text = "Titre".into();
+        a.dimension_label = Some(label);
+        // Texte au milieu du trait, avec ses poignées (déplacer, tourner).
+        let b = a.label_box(measure).unwrap();
+        assert_eq!((b.center.x, b.center.y), (100.0, 0.0));
+        assert_eq!(a.handles().len(), 5);
+        assert!(a.is_rotation_handle(4));
+        assert!(a.label_gap(measure).is_some());
+        a.move_handle(3, Pt::new(50.0, -30.0));
+        let b = a.label_box(measure).unwrap();
+        assert!((b.center.x - 50.0).abs() < 0.01 && (b.center.y + 30.0).abs() < 0.01);
+        // À côté du trait : plus de coupure, et la boîte englobe le texte.
+        assert!(a.label_gap(measure).is_none());
+        assert!(a.bounds(measure).min.y < -30.0);
+        assert!(a.hit(Pt::new(50.0, -30.0), 1.0, measure));
+    }
+
     fn arrow(from: Pt, to: Pt) -> Shape {
         Shape::Arrow {
             from,
@@ -1879,10 +2638,63 @@ mod tests {
 
     #[test]
     fn text_wraps_at_spaces_and_inside_long_words() {
-        assert_eq!(wrap_text("un deux trois", 10.0, 70.0, &mono), "un deux\ntrois");
+        assert_eq!(
+            wrap_text("un deux trois", 10.0, 70.0, &mono),
+            "un deux\ntrois"
+        );
         assert_eq!(wrap_text("abcdefgh", 10.0, 30.0, &mono), "abc\ndef\ngh");
         // Retours tapés gardés ; texte qui tient : inchangé.
         assert_eq!(wrap_text("a b\nc", 10.0, 200.0, &mono), "a b\nc");
+    }
+
+    #[test]
+    fn resizing_a_text_frame_scales_the_text() {
+        let mut a = ann(Shape::Text {
+            at: Pt::new(10.0, 10.0),
+            text: "un deux trois".into(),
+            size: 10.0,
+            boxed: false,
+        });
+        a.text_width = Some(70.0);
+        let from = a.frame(mono).unwrap();
+        // Coin bas droit tiré : deux fois plus grand, proportions gardées.
+        let to = drag_frame(
+            from,
+            4,
+            Pt::new(from.min.x + from.width() * 2.0, from.max.y),
+            true,
+        );
+        a.fit(from, to);
+        let Shape::Text { size, .. } = a.shape else {
+            unreachable!()
+        };
+        assert_eq!(size, 20.0);
+        assert_eq!(a.text_width, Some(140.0));
+        // Mêmes retours à la ligne (mesure proportionnelle à la taille).
+        let scaled = |t: &str, s: f32| {
+            let (w, h) = mono(t, s);
+            (w * s / 10.0, h * s / 10.0)
+        };
+        assert_eq!(a.shown_text("un deux trois", 20.0, &scaled), "un deux\ntrois");
+        // Et rétréci.
+        let from = a.frame(mono).unwrap();
+        let to = drag_frame(
+            from,
+            4,
+            Pt::new(
+                from.min.x + from.width() / 4.0,
+                from.min.y + from.height() / 4.0,
+            ),
+            true,
+        );
+        a.fit(from, to);
+        let Shape::Text { size, .. } = a.shape else {
+            unreachable!()
+        };
+        assert!(size < 10.0, "{size}");
+        // La largeur suit la taille.
+        let w = a.text_width.unwrap();
+        assert!((w / size - 7.0).abs() < 0.01, "{w} / {size}");
     }
 
     #[test]
@@ -1911,7 +2723,11 @@ mod tests {
         assert!(json.contains("text_width"));
         assert_eq!(serde_json::from_str::<Annotation>(&json).unwrap(), a);
         let plain = ann(rect(Pt::new(0.0, 0.0), Pt::new(1.0, 1.0)));
-        assert!(!serde_json::to_string(&plain).unwrap().contains("text_width"));
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("text_width")
+        );
     }
 
     #[test]
@@ -2331,9 +3147,10 @@ mod tests {
             size: 10.0,
             tail: Pt::new(0.0, 200.0),
         });
-        assert_eq!(b.handles().len(), 1);
+        // La pointe, puis la poignée de taille.
+        assert_eq!(b.handles().len(), 2);
         b.bubble = BubbleKind::NoTail;
-        assert!(b.handles().is_empty());
+        assert_eq!(b.handles().len(), 1);
         assert!(b.bounds(no_text).max.y < 100.0, "la pointe ne compte plus");
         let mut s = ann(Shape::Step {
             at: Pt::new(50.0, 50.0),
@@ -2342,7 +3159,66 @@ mod tests {
         });
         s.step_tail = StepTail::Pin;
         assert!(s.bounds(no_text).max.y > 50.0 + step_radius(4.0) * 1.5);
-        assert!(s.handles().is_empty());
+        assert_eq!(s.handles().len(), 1, "seule la poignée de taille");
+    }
+
+    #[test]
+    fn bubbles_follow_their_text_or_a_chosen_size() {
+        let measure = |t: &str, s: f32| (t.chars().count() as f32 * s * 0.5, s);
+        let mut b = ann(Shape::Bubble {
+            at: Pt::new(0.0, 0.0),
+            text: "abcd".into(),
+            size: 20.0,
+            tail: Pt::new(0.0, 200.0),
+        });
+        let auto = b.bubble_frame(measure).unwrap();
+        assert_eq!(auto.width(), 40.0 + 2.0 * text_padding(20.0).0);
+        // Agrandie à la main : autour du même centre.
+        b.box_size = Some((200.0, 100.0));
+        let big = b.bubble_frame(measure).unwrap();
+        assert_eq!((big.width(), big.height()), (200.0, 100.0));
+        assert!(big.center().dist(auto.center()) < 1e-3);
+        // Jamais plus petite que son texte.
+        b.box_size = Some((5.0, 5.0));
+        assert_eq!(b.bubble_frame(measure).unwrap(), auto);
+        // La poignée de taille (la dernière) la règle.
+        b.box_size = None;
+        let last = b.handles().len() - 1;
+        let c = b.bubble_frame(crate::render::text_size).unwrap().center();
+        b.move_handle(last, c.offset(150.0, 60.0));
+        assert_eq!(b.box_size, Some((300.0, 120.0)));
+        assert!(matches!(b.shape, Shape::Bubble { tail, .. } if tail == Pt::new(0.0, 200.0)));
+    }
+
+    #[test]
+    fn steps_grow_with_their_number_or_take_a_chosen_size() {
+        let measure = |t: &str, s: f32| (t.chars().count() as f32 * s * 0.6, s);
+        let mut s = ann(Shape::Step {
+            at: Pt::new(50.0, 50.0),
+            number: 1,
+            tail: None,
+        });
+        let base = step_radius(s.width);
+        assert_eq!(
+            s.step_metrics(measure).unwrap().0,
+            base,
+            "un chiffre : comme avant"
+        );
+        if let Shape::Step { number, .. } = &mut s.shape {
+            *number = 12345;
+        }
+        let (r, size) = s.step_metrics(measure).unwrap();
+        assert!(r > base, "le disque grandit pour son numéro");
+        assert!(measure("12345", size).0 <= r * 1.6 + 1e-3);
+        // Taille choisie : le disque la garde, le numéro se réduit pour tenir.
+        s.box_size = Some((20.0, 20.0));
+        let (r, size) = s.step_metrics(measure).unwrap();
+        assert_eq!(r, 10.0);
+        assert!(measure("12345", size).0 <= r * 1.6 + 1e-3);
+        // Par la poignée de taille, depuis le centre.
+        let last = s.handles().len() - 1;
+        s.move_handle(last, Pt::new(80.0, 50.0));
+        assert_eq!(s.box_size, Some((60.0, 60.0)));
     }
 
     #[test]
@@ -2384,5 +3260,181 @@ mod tests {
             Rgba::rgb(0x7f, 0x3a, 0xed).contrast(),
             Rgba::rgb(255, 255, 255)
         );
+    }
+
+    fn labelled(from: Pt, to: Pt, text: &str) -> Annotation {
+        let mut a = ann(Shape::Arrow {
+            from,
+            to,
+            style: ArrowStyle::Dimension,
+            bend: None,
+            ends: DimensionEnds::default(),
+        });
+        let mut label = DimensionLabel::new(12.0);
+        label.text = text.into();
+        a.dimension_label = Some(label);
+        a
+    }
+
+    #[test]
+    fn dimension_label_sits_on_the_line_and_moves_by_its_handle() {
+        let mut a = labelled(Pt::new(0.0, 50.0), Pt::new(100.0, 50.0), "12 mm");
+        let b = a.label_box(mono).unwrap();
+        assert_eq!(b.center, Pt::new(50.0, 50.0));
+        assert_eq!(b.angle, 0.0);
+        assert_eq!((b.width, b.height), (50.0, 12.0));
+        // Posé sur le trait : le trait est coupé sous le texte (plus une marge).
+        let (g0, g1) = a.label_gap(mono).unwrap();
+        assert!(g0 < 25.0 && g1 > 75.0 && g0 > 15.0 && g1 < 85.0);
+        // Sa poignée, avant celle de sa rotation, le déplace ; écarté du trait, le
+        // trait est entier.
+        let last = a.handles().len() - 2;
+        assert_eq!(a.handles()[last], b.center);
+        assert!(a.is_rotation_handle(last + 1) && !a.is_rotation_handle(last));
+        a.move_handle(last, Pt::new(30.0, 20.0));
+        let moved = a.label_box(mono).unwrap();
+        assert!(moved.center.dist(Pt::new(30.0, 20.0)) < 1e-3);
+        assert!(a.label_gap(mono).is_none());
+        // Il suit la cote quand on la déplace ou qu'on en étire un bout.
+        a.translate(10.0, 5.0);
+        assert!(a.label_box(mono).unwrap().center.dist(Pt::new(40.0, 25.0)) < 1e-3);
+        a.move_handle(1, Pt::new(210.0, 55.0));
+        assert!(a.label_box(mono).unwrap().center.dist(Pt::new(70.0, 25.0)) < 1e-3);
+        // On le touche, il compte dans le cadre.
+        assert!(a.hit(Pt::new(70.0, 25.0), 1.0, mono));
+        assert!(a.bounds(mono).min.y <= 25.0 - 6.0);
+    }
+
+    #[test]
+    fn dimension_label_turns_by_its_knob_relative_to_the_image() {
+        let mut a = labelled(Pt::new(0.0, 50.0), Pt::new(100.0, 50.0), "12 mm");
+        let knob = a.handles().len() - 1;
+        // Poignée tirée à droite du centre : le haut du texte regarde à droite, 90°.
+        a.move_handle(knob, Pt::new(90.0, 50.0));
+        assert_eq!(a.dimension_label.as_ref().unwrap().angle, Some(90.0));
+        let b = a.label_box(mono).unwrap();
+        assert!((b.angle - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        // Tourné en travers, le texte coupe le trait sur sa hauteur, pas sa largeur.
+        let (g0, g1) = a.label_gap(mono).unwrap();
+        assert!(g1 - g0 < 20.0, "{g0}..{g1}");
+        // L'angle est par rapport à l'image : la cote tournée ne le change pas.
+        a.move_handle(1, Pt::new(0.0, 150.0));
+        assert_eq!(a.dimension_label.as_ref().unwrap().angle, Some(90.0));
+        // Maj : par pas de 15°.
+        a.move_handle(knob, Pt::new(70.0, 37.0));
+        a.snap_rotation(knob, 15.0);
+        let angle = a.dimension_label.as_ref().unwrap().angle.unwrap();
+        assert_eq!(angle % 15.0, 0.0);
+    }
+
+    #[test]
+    fn text_turns_around_its_center() {
+        let mut t = ann(Shape::Text {
+            at: Pt::new(10.0, 10.0),
+            text: "abcd".into(),
+            size: 10.0,
+            boxed: false,
+        });
+        let straight = t.bounds(mono);
+        assert_eq!(t.handles().len(), 1, "la poignée de rotation");
+        assert!(t.frame(mono).is_some());
+        // Poignée tirée sous le centre : texte à l'envers (180°).
+        let c = straight.center();
+        // La poignée mesure le texte avec la vraie police.
+        let real = t.text_turn(crate::render::text_size).unwrap().center;
+        t.move_handle(0, real.offset(0.0, 40.0));
+        assert_eq!(t.rotation, 180.0);
+        t.move_handle(0, real.offset(40.0, 0.0));
+        assert_eq!(t.rotation, 90.0);
+        // Tourné d'un quart : le cadre devient haut et étroit, autour du même centre.
+        let turned = t.bounds(mono);
+        assert!((turned.width() - straight.height()).abs() < 1e-3);
+        assert!((turned.height() - straight.width()).abs() < 1e-3);
+        assert!(turned.center().dist(c) < 1e-3);
+        assert!(t.hit(c.offset(0.0, straight.width() / 2.0 - 1.0), 0.5, mono));
+        assert!(!t.hit(c.offset(straight.width() / 2.0 - 1.0, 0.0), 0.5, mono));
+        // Pas de cadre à étirer, et la rotation est enregistrée.
+        assert!(t.frame(mono).is_none());
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(serde_json::from_str::<Annotation>(&json).unwrap(), t);
+        t.rotation = 0.0;
+        assert!(!serde_json::to_string(&t).unwrap().contains("rotation"));
+    }
+
+    #[test]
+    fn empty_dimension_label_draws_nothing() {
+        let a = labelled(Pt::new(0.0, 50.0), Pt::new(100.0, 50.0), "  ");
+        assert!(a.label_box(mono).is_none());
+        assert!(a.label_gap(mono).is_none());
+        // Pas de poignée de texte : celles d'une cote ordinaire.
+        assert_eq!(a.handles().len(), 5);
+    }
+
+    #[test]
+    fn dimension_label_is_never_upside_down() {
+        use std::f32::consts::FRAC_PI_2;
+        let o = Pt::new(0.0, 0.0);
+        assert_eq!(readable_angle(o, Pt::new(100.0, 0.0)), 0.0);
+        assert!(readable_angle(o, Pt::new(-100.0, 0.0)).abs() < 1e-4);
+        // Verticale, dans un sens ou dans l'autre : se lit de bas en haut.
+        assert!((readable_angle(o, Pt::new(0.0, -100.0)) + FRAC_PI_2).abs() < 1e-4);
+        assert!((readable_angle(o, Pt::new(0.0, 100.0)) + FRAC_PI_2).abs() < 1e-4);
+        let a = labelled(Pt::new(100.0, 0.0), Pt::new(0.0, 100.0), "x");
+        let b = a.label_box(mono).unwrap();
+        assert!((b.angle + std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+        // Le texte tourné : touché le long de la cote, pas à côté.
+        assert!(b.contains(Pt::new(53.0, 47.0), 0.0));
+        assert!(!b.contains(Pt::new(58.0, 58.0), 0.0));
+    }
+
+    #[test]
+    fn dimension_cut_leaves_the_pieces_outside_the_gap() {
+        let a = labelled(Pt::new(0.0, 0.0), Pt::new(100.0, 0.0), "x");
+        let (d, _) = a.dimension().unwrap();
+        let (p, q) = (Pt::new(0.0, 0.0), Pt::new(100.0, 0.0));
+        let xs = |pieces: Vec<[Pt; 2]>| -> Vec<[i32; 2]> {
+            pieces
+                .iter()
+                .map(|[a, b]| [a.x.round() as i32, b.x.round() as i32])
+                .collect()
+        };
+        assert_eq!(xs(d.cut(p, q, None)), vec![[0, 100]]);
+        assert_eq!(
+            xs(d.cut(p, q, Some((40.0, 60.0)))),
+            vec![[0, 40], [60, 100]]
+        );
+        // Segment pris à l'envers, trou au bout, trou qui couvre tout.
+        assert_eq!(xs(d.cut(q, p, Some((90.0, 120.0)))), vec![[0, 90]]);
+        assert!(d.cut(p, q, Some((-10.0, 110.0))).is_empty());
+    }
+
+    #[test]
+    fn dimension_parts_follow_the_arrow_unless_set() {
+        let mut a = labelled(Pt::new(0.0, 0.0), Pt::new(100.0, 0.0), "x");
+        assert_eq!(a.extension_paint(0), (a.color, 2.0, LineStyle::Solid));
+        assert_eq!(a.label_color(), a.color);
+        let blue = Rgba::rgb(0, 0, 255);
+        a.extension_style = PartStyle {
+            color: Some(blue),
+            width: Some(5.0),
+            dash: Some(LineStyle::Dotted),
+            ..PartStyle::default()
+        };
+        a.dimension_label.as_mut().unwrap().color = Some(blue);
+        assert_eq!(a.extension_paint(0), (blue, 5.0, LineStyle::Dotted));
+        assert_eq!(a.extension_paint(1), (blue, 5.0, LineStyle::Dotted));
+        // Le second rappel réglé seul : le premier ne bouge pas.
+        a.extension_part_mut(1).color = Some(Rgba::rgb(0, 255, 0));
+        assert_eq!(a.extension_paint(1).0, Rgba::rgb(0, 255, 0));
+        assert_eq!(a.extension_paint(0).0, blue);
+        a.extension_part_mut(0).width = Some(9.0);
+        assert_eq!((a.extension_paint(0).1, a.extension_paint(1).1), (9.0, 5.0));
+        assert_eq!(a.label_color(), blue);
+        // Enregistrée puis relue à l'identique ; une cote d'avant n'a aucun des champs.
+        let json = serde_json::to_string(&a).unwrap();
+        assert_eq!(serde_json::from_str::<Annotation>(&json).unwrap(), a);
+        let plain = ann(arrow(Pt::new(0.0, 0.0), Pt::new(1.0, 1.0)));
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("dimension_label") && !json.contains("extension_style"));
     }
 }

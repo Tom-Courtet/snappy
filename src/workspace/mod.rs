@@ -184,6 +184,10 @@ struct AutoClose {
     /// La fenêtre a eu le focus au moins une fois (sinon, elle vient de s'ouvrir).
     ever_focused: bool,
     lost_since: Option<Instant>,
+    /// Une autre application vient d'être ouverte depuis la fenêtre (dossier,
+    /// Explorateur, courriel…) : pas de fermeture avant que la fenêtre ait repris
+    /// le focus.
+    held: bool,
 }
 
 impl AutoClose {
@@ -200,9 +204,10 @@ impl AutoClose {
         if focused == Some(true) {
             self.ever_focused = true;
             self.lost_since = None;
+            self.held = false;
             return (false, None);
         }
-        if busy || !enabled || !self.ever_focused || focused.is_none() {
+        if busy || self.held || !enabled || !self.ever_focused || focused.is_none() {
             self.lost_since = None;
             return (false, None);
         }
@@ -218,6 +223,13 @@ impl AutoClose {
     /// Après une boîte de dialogue native (elle prend le focus) : on recompte.
     fn reset(&mut self) {
         self.lost_since = None;
+    }
+
+    /// Avant d'ouvrir une autre application : la fenêtre reste ouverte jusqu'à ce
+    /// qu'on y revienne.
+    fn hold(&mut self) {
+        self.lost_since = None;
+        self.held = true;
     }
 }
 
@@ -372,6 +384,17 @@ impl Workspace {
 
     /// Relit le dossier courant et la liste des espaces.
     fn refresh(&mut self) {
+        // Dossier des captures changé dans les réglages : la fenêtre le suit.
+        let root = self.store.captures_dir();
+        if root != self.root {
+            let _ = std::fs::create_dir_all(&root);
+            self.current = workspace_dir(&root, &self.prefs.workspace);
+            self.root = root;
+            self.items.clear();
+            self.selection.clear();
+            self.cursor = None;
+            self.thumbs.clear_queue();
+        }
         if !self.current.is_dir() {
             self.current = self.root.clone();
             self.prefs.workspace.clear();
@@ -618,7 +641,7 @@ impl Workspace {
         let images: Result<Vec<_>> = paths.iter().map(|p| files::flattened(p)).collect();
         let result = images
             .map(|imgs| files::merge(&imgs, horizontal))
-            .and_then(|img| history::save_capture(&self.current, &img));
+            .and_then(|img| history::save_capture_in(&self.store, &self.current, &img));
         if let Some(new) = self.report(result) {
             self.refresh();
             self.select_only(new);
@@ -909,6 +932,28 @@ mod tests {
         a.update(Some(true), t0 + Duration::from_secs(1), true, d, false);
         assert!(
             !a.update(Some(false), t0 + Duration::from_secs(4), true, d, false)
+                .0
+        );
+    }
+
+    #[test]
+    fn auto_close_waits_for_a_return_after_opening_another_app() {
+        let mut a = AutoClose::default();
+        let t0 = Instant::now();
+        let d = Duration::from_secs(3);
+        a.update(Some(true), t0, true, d, false);
+        // « Ouvrir le dossier » : l'Explorateur prend le focus, la fenêtre reste.
+        a.hold();
+        a.update(Some(false), t0, true, d, false);
+        assert!(
+            !a.update(Some(false), t0 + Duration::from_secs(60), true, d, false)
+                .0
+        );
+        // Retour dans la fenêtre puis départ : la fermeture reprend.
+        a.update(Some(true), t0 + Duration::from_secs(61), true, d, false);
+        a.update(Some(false), t0 + Duration::from_secs(62), true, d, false);
+        assert!(
+            a.update(Some(false), t0 + Duration::from_secs(66), true, d, false)
                 .0
         );
     }

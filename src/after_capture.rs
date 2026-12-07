@@ -85,7 +85,13 @@ pub fn after_overlay(store: &Store, outcome: Outcome) -> Result<()> {
         }
         Outcome::Saved(exported) => {
             log::info!("enregistré : {}", exported.display());
-            copy_file(config.clipboard, &exported);
+            // « Enregistrer » copie aussi l'image (demande de l'utilisateur) ; les
+            // autres réglages du presse-papiers restent maîtres.
+            let content = match config.clipboard {
+                ClipboardContent::Snappy => ClipboardContent::Image,
+                other => other,
+            };
+            copy_file(content, &exported);
             follow(
                 config.after_capture,
                 recent_capture(&store.captures_dir()).as_deref(),

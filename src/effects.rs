@@ -111,6 +111,15 @@ pub enum ImageEdit {
     },
     /// « Changer l'image principale » : repart de cette image, annotations gardées.
     ReplaceBase { path: PathBuf },
+    /// Zone agrandie d'elle-même (fond transparent) pour les annotations qui
+    /// dépassent de l'image. Dernière retouche de la liste, recalculée par l'éditeur
+    /// quand les annotations changent : elle rétrécit quand elles reviennent.
+    Fit {
+        left: u32,
+        top: u32,
+        right: u32,
+        bottom: u32,
+    },
 }
 
 /// Côtés déchirés.
@@ -246,6 +255,12 @@ impl ImageEdit {
                 },
             },
             Self::ReplaceBase { .. } => return None,
+            Self::Fit {
+                left,
+                top,
+                right,
+                bottom,
+            } => (w + left + right, h + top + bottom),
         })
     }
 
@@ -303,6 +318,16 @@ impl ImageEdit {
                 }
             },
             Self::ReplaceBase { .. } => img.clone(),
+            &Self::Fit {
+                left,
+                top,
+                right,
+                bottom,
+            } => {
+                let mut out = RgbaImage::new(src.0 + left + right, src.1 + top + bottom);
+                imageops::replace(&mut out, img, i64::from(left), i64::from(top));
+                out
+            }
         }
     }
 
@@ -352,6 +377,7 @@ impl ImageEdit {
                 }
             }
             Self::ReplaceBase { .. } => p,
+            Self::Fit { left, top, .. } => p.offset(left as f32, top as f32),
         }
     }
 
@@ -360,7 +386,7 @@ impl ImageEdit {
     pub fn unmap_point(&self, src: (u32, u32), p: Pt) -> Pt {
         let out = self.output_size(src).unwrap_or(src);
         match *self {
-            Self::Crop { .. } | Self::Canvas { .. } => {
+            Self::Crop { .. } | Self::Canvas { .. } | Self::Fit { .. } => {
                 let o = self.map_point(src, Pt::default());
                 p.offset(-o.x, -o.y)
             }
@@ -435,6 +461,29 @@ pub fn transform_annotations(
     };
     for ann in annotations {
         transform_annotation(ann, &map, factor);
+        turn_with(ann, edit, inverse);
+    }
+}
+
+/// Texte tourné (ou texte de cote orienté) : son angle suit un quart de tour ou un
+/// miroir de l'image. Un texte droit le reste, comme avant.
+fn turn_with(ann: &mut Annotation, edit: &ImageEdit, inverse: bool) {
+    let turn = |a: f32| -> f32 {
+        let a = match *edit {
+            ImageEdit::Rotate { quarters } => {
+                let q = f32::from(quarters % 4) * 90.0;
+                if inverse { a - q } else { a + q }
+            }
+            ImageEdit::Flip { .. } => -a,
+            _ => a,
+        };
+        crate::model::normalize_degrees(a)
+    };
+    if ann.is_turned() {
+        ann.rotation = turn(ann.rotation);
+    }
+    if let Some(label) = &mut ann.dimension_label {
+        label.angle = label.angle.map(turn);
     }
 }
 
@@ -442,6 +491,26 @@ pub fn transform_annotations(
 /// textes et bulles gardent leur centre au bon endroit (ils ne pivotent pas).
 pub fn transform_annotation(ann: &mut Annotation, f: &impl Fn(Pt) -> Pt, factor: f32) {
     ann.width *= factor;
+    if let Some(w) = &mut ann.extension_style.width {
+        *w *= factor;
+    }
+    if let Some(w) = ann.extension_end.as_mut().and_then(|e| e.width.as_mut()) {
+        *w *= factor;
+    }
+    // Parties réglées à part (D51) : leurs tailles suivent l'image.
+    for part in ann.pieces.values_mut() {
+        for v in [&mut part.width, &mut part.size, &mut part.radius]
+            .into_iter()
+            .flatten()
+        {
+            *v *= factor;
+        }
+    }
+    // Bulle et pastille à la taille choisie : elle suit l'image.
+    if let Some((w, h)) = &mut ann.box_size {
+        *w *= factor;
+        *h *= factor;
+    }
     let mv = |p: &mut Pt| *p = f(*p);
     // Texte posé par son coin haut gauche : on déplace son centre.
     let measure = crate::fonts::styled(&ann.text_style, &render::text_size);
@@ -480,6 +549,10 @@ pub fn transform_annotation(ann: &mut Annotation, f: &impl Fn(Pt) -> Pt, factor:
                 let [e0, e1] = d.extensions();
                 [f(e0[0]), f(e1[0])]
             });
+            // Texte d'une cote : son centre suit, sa taille aussi.
+            let label_at = ann.dimension_label.as_ref().map(|l| {
+                f(crate::model::Dimension::new(*from, *to, *bend, *ends, 0.0).label_center(l))
+            });
             mv(from);
             mv(to);
             if let Some(b) = bend {
@@ -492,6 +565,11 @@ pub fn transform_annotation(ann: &mut Annotation, f: &impl Fn(Pt) -> Pt, factor:
             if let Some(t) = &mut ends.tails {
                 t[0] *= factor;
                 t[1] *= factor;
+            }
+            if let (Some(label), Some(c)) = (&mut ann.dimension_label, label_at) {
+                let d = crate::model::Dimension::new(*from, *to, None, *ends, 0.0);
+                (label.along, label.across) = d.label_toward(c);
+                label.size *= factor;
             }
             true
         }
@@ -1514,6 +1592,49 @@ mod tests {
     }
 
     #[test]
+    fn fit_edit_pads_with_transparency_and_moves_annotations() {
+        use crate::model::Shape;
+        let img = RgbaImage::from_pixel(100, 50, image::Rgba([9, 9, 9, 255]));
+        let edit = ImageEdit::Fit {
+            left: 0,
+            top: 5,
+            right: 60,
+            bottom: 0,
+        };
+        let out = edit.apply(&img);
+        assert_eq!(out.dimensions(), (160, 55));
+        assert_eq!(edit.output_size((100, 50)), Some((160, 55)));
+        // La capture garde ses pixels, décalée de 5 vers le bas ; le reste est
+        // transparent.
+        assert_eq!(out.get_pixel(0, 5).0, [9, 9, 9, 255]);
+        assert_eq!(out.get_pixel(150, 20).0[3], 0);
+        assert_eq!(out.get_pixel(0, 0).0[3], 0);
+        let mut anns = vec![Annotation::new(
+            Shape::Image {
+                a: Pt::new(100.0, -5.0),
+                b: Pt::new(160.0, 45.0),
+                file: "image.png".into(),
+                ratio: 1.2,
+            },
+            Rgba(0, 0, 0, 255),
+            1.0,
+        )];
+        transform_annotations(&mut anns, &edit, (100, 50), false);
+        let b = anns[0].bounds(render::text_size);
+        assert_eq!(
+            (b.min.x, b.min.y, b.max.x, b.max.y),
+            (100.0, 0.0, 160.0, 50.0)
+        );
+        // Et retour.
+        transform_annotations(&mut anns, &edit, (100, 50), true);
+        let b = anns[0].bounds(render::text_size);
+        assert_eq!((b.min.x, b.min.y), (100.0, -5.0));
+        // Relue d'un fichier.
+        let json = serde_json::to_string(&edit).unwrap();
+        assert_eq!(serde_json::from_str::<ImageEdit>(&json).unwrap(), edit);
+    }
+
+    #[test]
     fn auto_canvas_grows_around_outside_annotations() {
         let img = gradient(20, 20);
         let (grown, anns) = auto_canvas(&img, &[step_at(-10.0, 10.0)], Background::Transparent);
@@ -1676,5 +1797,41 @@ mod tests {
         assert_eq!(again.len(), bytes.len());
         assert!((png_dpi(&again).unwrap() - 72.0).abs() < 0.1);
         assert_eq!(png_with_dpi(b"pas un png", 72.0), None);
+    }
+
+    #[test]
+    fn dimension_label_follows_image_edits() {
+        use crate::model::{Annotation, ArrowStyle, DimensionEnds, DimensionLabel, Rgba, Shape};
+        let mut a = Annotation::new(
+            Shape::Arrow {
+                from: Pt::new(10.0, 50.0),
+                to: Pt::new(110.0, 50.0),
+                style: ArrowStyle::Dimension,
+                bend: None,
+                ends: DimensionEnds::default(),
+            },
+            Rgba::rgb(255, 0, 0),
+            4.0,
+        );
+        let mut label = DimensionLabel::new(20.0);
+        label.text = "25".into();
+        label.along = 0.3;
+        label.across = -15.0;
+        a.dimension_label = Some(label);
+        let center = |a: &Annotation| {
+            let (d, _) = a.dimension().unwrap();
+            d.label_center(a.dimension_label.as_ref().unwrap())
+        };
+        // Miroir : le texte reste du même côté du trait, au même endroit de l'image.
+        let before = center(&a);
+        let mirror = |p: Pt| Pt::new(200.0 - p.x, p.y);
+        transform_annotation(&mut a, &mirror, 1.0);
+        assert!(center(&a).dist(mirror(before)) < 1e-3);
+        // Image deux fois plus grande : position et taille suivent.
+        let before = center(&a);
+        let double = |p: Pt| Pt::new(p.x * 2.0, p.y * 2.0);
+        transform_annotation(&mut a, &double, 2.0);
+        assert!(center(&a).dist(double(before)) < 1e-3);
+        assert_eq!(a.dimension_label.as_ref().unwrap().size, 40.0);
     }
 }

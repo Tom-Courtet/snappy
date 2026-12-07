@@ -58,26 +58,20 @@ pub fn read_png(path: &Path) -> Result<RgbaImage> {
         .to_rgba8())
 }
 
-/// Enregistre une nouvelle capture dans l'historique ; rend le chemin de l'image.
-///
-/// Son nom suit le réglage « Nom du fichier » (lu dans la config du dossier de
-/// données qui contient `captures_dir`) : par défaut, [`new_name`].
-pub fn save_capture(captures_dir: &Path, img: &RgbaImage) -> Result<PathBuf> {
-    let rule = captures_dir
-        .parent()
-        .and_then(|root| Store::open(root).ok())
-        .map(|store| store.peek().file_name)
-        .unwrap_or_default();
-    let stem = match rule {
+/// Enregistre une nouvelle capture dans le dossier des captures ; rend le chemin
+/// de l'image. Son nom suit le réglage « Nom du fichier » : par défaut,
+/// [`new_name`].
+pub fn save_capture(store: &Store, img: &RgbaImage) -> Result<PathBuf> {
+    save_capture_in(store, &store.captures_dir(), img)
+}
+
+/// Comme [`save_capture`], dans un dossier donné (un espace de travail).
+pub fn save_capture_in(store: &Store, dir: &Path, img: &RgbaImage) -> Result<PathBuf> {
+    let stem = match store.peek().file_name {
         FileName::Date => new_name(),
-        rule => name_for(
-            &rule,
-            captures_dir,
-            &jiff::ZonedDateTime::now(),
-            &name_context(),
-        ),
+        rule => name_for(&rule, dir, &jiff::ZonedDateTime::now(), &name_context()),
     };
-    let path = free_path(captures_dir, &stem, "png");
+    let path = free_path(dir, &stem, "png");
     write_png(&path, img)?;
     Ok(path)
 }
@@ -781,7 +775,7 @@ mod tests {
     fn capture_and_annotations_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let img = RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255]));
-        let path = save_capture(dir.path(), &img).unwrap();
+        let path = save_capture(&Store::open(dir.path()).unwrap(), &img).unwrap();
         assert_eq!(read_png(&path).unwrap(), img);
         assert_eq!(load_doc(&path), Doc::default());
         let doc = Doc {
@@ -954,7 +948,7 @@ mod tests {
         let store = Store::open(root.path()).unwrap();
         let img = RgbaImage::new(2, 2);
         // Sans config : le nom par date, comme avant.
-        let first = save_capture(&store.captures_dir(), &img).unwrap();
+        let first = save_capture(&store, &img).unwrap();
         let stem = first.file_stem().unwrap().to_str().unwrap();
         assert!(stem.starts_with("snappy-20"), "{stem}");
         store
@@ -963,8 +957,8 @@ mod tests {
                 ..Config::default()
             })
             .unwrap();
-        let a = save_capture(&store.captures_dir(), &img).unwrap();
-        let b = save_capture(&store.captures_dir(), &img).unwrap();
+        let a = save_capture(&store, &img).unwrap();
+        let b = save_capture(&store, &img).unwrap();
         assert_eq!(a, store.captures_dir().join("snappy_1.png"));
         assert_eq!(b, store.captures_dir().join("snappy_2.png"));
     }
@@ -973,7 +967,7 @@ mod tests {
     fn watermark_is_an_editable_annotation() {
         let dir = tempfile::tempdir().unwrap();
         let img = RgbaImage::from_pixel(400, 300, image::Rgba([0, 0, 0, 255]));
-        let path = save_capture(dir.path(), &img).unwrap();
+        let path = save_capture(&Store::open(dir.path()).unwrap(), &img).unwrap();
         let mut config = Config::default();
         // Désactivé par défaut : rien.
         assert!(!apply_watermark(&path, &config).unwrap());

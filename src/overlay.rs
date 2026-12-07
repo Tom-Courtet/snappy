@@ -8,6 +8,9 @@
 //!   entier) ;
 //! - glisser : nouvelle sélection ; glisser dans la sélection : la déplacer ;
 //!   poignées : la redimensionner ; flèches : la décaler d'un point (⇧ : dix) ;
+//! - sans sélection (ou pendant un tracé) : flèches : le curseur d'un pixel (⇧ :
+//!   dix) ; Espace ou Entrée : premier coin, puis Espace : second coin, Entrée :
+//!   second coin et copier (comme l'outil Capture de Windows) ;
 //! - molette ou pincement : zoom sur l'écran figé, centré sur le curseur ;
 //!   0 : taille réelle ;
 //! - Entrée, ⌘C ou double-clic : copier ; ⌘S : enregistrer ; E : annoter ;
@@ -196,6 +199,9 @@ fn overlay_builder(shot: &Shot, title: &str) -> egui::ViewportBuilder {
 const HANDLE: f32 = 8.0;
 /// En deçà, un glisser est un clic (points).
 const CLICK_SLOP: f32 = 3.0;
+/// Écart (points) sous lequel un mouvement de souris n'est que l'écho du curseur
+/// déplacé aux flèches.
+const KEY_ECHO: f32 = 2.0;
 /// Loupe : côté de la zone grossie (pixels de l'image) et grossissement.
 const LOUPE_PIXELS: i32 = 15;
 const LOUPE_ZOOM: f32 = 8.0;
@@ -409,6 +415,11 @@ struct Overlay {
     clicked_window: Option<(String, String)>,
     /// Fermeture différée (confirmation de la pipette seule).
     close_at: Option<Instant>,
+    /// Curseur déplacé aux flèches : écran et position (points de la fenêtre), en
+    /// attendant le prochain mouvement de la souris.
+    key_pointer: Option<(usize, Pos2)>,
+    /// Le tracé en cours a été commencé au clavier (Espace ou Entrée).
+    key_drag: bool,
 }
 
 impl Overlay {
@@ -466,6 +477,8 @@ impl Overlay {
             hover_screen: None,
             clicked_window: None,
             close_at: None,
+            key_pointer: None,
+            key_drag: false,
         }
     }
 
@@ -515,7 +528,7 @@ impl Overlay {
 
     fn copy(&mut self, ctx: &egui::Context) {
         let Some(img) = self.cropped() else { return };
-        match history::save_capture(&self.store.captures_dir(), &img) {
+        match history::save_capture(&self.store, &img) {
             Ok(path) => self.record_context(&path),
             Err(e) => log::warn!("historique : {e:#}"),
         }
@@ -527,7 +540,7 @@ impl Overlay {
 
     fn save(&mut self, ctx: &egui::Context) {
         let Some(img) = self.cropped() else { return };
-        let result = history::save_capture(&self.store.captures_dir(), &img).and_then(|original| {
+        let result = history::save_capture(&self.store, &img).and_then(|original| {
             self.record_context(&original);
             let dir = self.store.save_dir(&self.store.load());
             history::export(&dir, &original, &img)
@@ -540,7 +553,7 @@ impl Overlay {
 
     fn edit(&mut self, ctx: &egui::Context) {
         let Some(img) = self.cropped() else { return };
-        match history::save_capture(&self.store.captures_dir(), &img) {
+        match history::save_capture(&self.store, &img) {
             Ok(path) => {
                 self.record_context(&path);
                 self.finish(ctx, Outcome::Edit(path));
@@ -602,8 +615,9 @@ impl Overlay {
             full_screen: bool,
             pipette: bool,
             decimal: bool,
+            space: bool,
         }
-        let k = ctx.input_mut(|inp| {
+        let mut k = ctx.input_mut(|inp| {
             let nudge = [
                 (Key::ArrowLeft, vec2(-1.0, 0.0)),
                 (Key::ArrowRight, vec2(1.0, 0.0)),
@@ -629,12 +643,19 @@ impl Overlay {
                 full_screen: inp.consume_key(Modifiers::NONE, Key::F),
                 pipette: inp.consume_key(Modifiers::NONE, Key::O),
                 decimal: inp.consume_key(Modifiers::NONE, Key::D),
+                space: inp.consume_key(Modifiers::NONE, Key::Space),
             }
         });
         if k.esc {
             if self.drag.take().is_none() {
                 self.finish(ctx, Outcome::Cancelled);
+            } else if std::mem::take(&mut self.key_drag) {
+                // Tracé au clavier abandonné : rien de sélectionné.
+                self.selection = None;
             }
+            return;
+        }
+        if self.keyboard_aim(ctx, i, &mut k.nudge, k.space, k.enter) {
             return;
         }
         if k.decimal {
@@ -734,12 +755,96 @@ impl Overlay {
     }
 
     /// Souris de l'écran `i` : visée, sélection, déplacement, redimensionnement.
+    /// Visée au clavier, sans sélection ou pendant un tracé : les flèches déplacent
+    /// le curseur d'un pixel de l'écran figé ; Espace ou Entrée fixent le premier
+    /// coin, puis Espace le second (Entrée : le second, et copier). `nudge` est
+    /// remis à zéro s'il a servi au curseur. `true` : la touche est prise.
+    fn keyboard_aim(
+        &mut self,
+        ctx: &egui::Context,
+        i: usize,
+        nudge: &mut Vec2,
+        space: bool,
+        enter: bool,
+    ) -> bool {
+        let drawing = matches!(self.drag, Some((_, Drag::New { .. })));
+        if self.key_drag && (space || enter) {
+            self.key_drag = false;
+            self.drag = None;
+            let zoom = self
+                .selection
+                .map_or(1.0, |s| self.screens[s.screen].view.zoom);
+            if self
+                .selection
+                .is_some_and(|s| s.rect.width().min(s.rect.height()) * zoom < 1.0)
+            {
+                self.selection = None;
+                return true;
+            }
+            match self.flow {
+                Flow::Pick(_) => self.deliver_pick(ctx),
+                Flow::Actions if enter => self.copy(ctx),
+                _ => {}
+            }
+            return true;
+        }
+        let aiming = self.pipette || self.selection.is_none() || drawing;
+        if !aiming {
+            return false;
+        }
+        let s = match (self.key_pointer, &self.drag) {
+            (_, Some((d, _))) => *d,
+            (Some((s, _)), None) => s,
+            (None, None) => self.hover_screen.unwrap_or(i),
+        };
+        let screen = &self.screens[s];
+        let window = Rect::from_min_size(Pos2::ZERO, screen.base_rect().size());
+        let pointer = match self.key_pointer {
+            Some((ks, p)) if ks == s => Some(p),
+            _ => ctx
+                .input_for(screen.viewport, |inp| inp.pointer.latest_pos())
+                .filter(|p| window.contains(*p)),
+        }
+        .unwrap_or_else(|| window.center());
+        if *nudge != Vec2::ZERO {
+            // Un pixel de l'image, à l'écran (zoom compris).
+            let step = screen.view.zoom / screen.scale();
+            let p = (pointer + *nudge * step).clamp(window.min, window.max - vec2(0.01, 0.01));
+            self.key_pointer = Some((s, p));
+            let f = screen.shot.frame;
+            platform::warp_cursor(
+                f.x + f64::from(p.x),
+                f.y + f64::from(p.y),
+                screen.shot.scale,
+            );
+            *nudge = Vec2::ZERO;
+            ctx.request_repaint();
+            return true;
+        }
+        if (space || enter) && !self.pipette && self.selection.is_none() && self.drag.is_none() {
+            let origin = screen.view.to_base(pointer);
+            self.drag = Some((s, Drag::New { origin }));
+            self.key_drag = true;
+            self.key_pointer = Some((s, pointer));
+            self.clicked_window = None;
+            self.selection = Some(Selection {
+                screen: s,
+                rect: Rect::from_min_max(origin, origin),
+            });
+            return true;
+        }
+        false
+    }
+
     fn handle_pointer(&mut self, ctx: &egui::Context, i: usize, response: &egui::Response) {
         let view = self.screens[i].view;
         let bounds = self.screens[i].base_rect();
-        let pointer = response
-            .interact_pointer_pos()
-            .or_else(|| ctx.pointer_latest_pos());
+        let pointer = match self.key_pointer {
+            Some((s, p)) if s == i => Some(p),
+            _ => response
+                .interact_pointer_pos()
+                .or_else(|| ctx.pointer_latest_pos()),
+        };
         // Pipette : un clic copie la couleur, rien ne se sélectionne.
         if self.pipette {
             if response.clicked()
@@ -762,6 +867,7 @@ impl Overlay {
             return;
         }
         if response.drag_started()
+            && !self.key_drag
             && let Some(p) = ctx.input(|inp| inp.pointer.press_origin()).or(pointer)
         {
             let base = view.to_base(p);
@@ -821,6 +927,7 @@ impl Overlay {
         // Clic hors de la sélection (ou sans sélection) : la fenêtre visée, sinon
         // l'écran entier.
         if response.clicked()
+            && !self.key_drag
             && let Some(p) = pointer
             && !sel_screen.is_some_and(|s| s.contains(p))
         {
@@ -1027,7 +1134,7 @@ impl Overlay {
 
     /// Barre d'actions sous la sélection (au-dessus, ou dedans, si pas la place).
     fn action_bar(&mut self, ctx: &egui::Context, i: usize, sel: Rect, window: Rect) {
-        const BAR: Vec2 = vec2(430.0, 44.0);
+        const BAR: Vec2 = vec2(540.0, 44.0);
         let mut at = pos2(sel.max.x - BAR.x, sel.max.y + 10.0);
         if at.y + BAR.y > window.max.y {
             at.y = sel.min.y - BAR.y - 10.0;
@@ -1045,7 +1152,7 @@ impl Overlay {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let primary = egui::Button::new(
-                            egui::RichText::new(format!("{}  Copier", icons::COPY))
+                            egui::RichText::new(format!("{}  Copier et supprimer", icons::COPY))
                                 .color(theme::ON_ACCENT_2),
                         )
                         .fill(theme::ACCENT_2);
@@ -1055,7 +1162,10 @@ impl Overlay {
                         }
                         if ui
                             .button(format!("{}  Enregistrer", icons::SAVE))
-                            .on_hover_text(keys::cmd(false, "S"))
+                            .on_hover_text(format!(
+                                "Enregistre l'image et la copie ({})",
+                                keys::cmd(false, "S")
+                            ))
                             .clicked()
                         {
                             action = Some(1);
@@ -1135,6 +1245,22 @@ impl Overlay {
                 ctx.request_repaint();
             }
         }
+        // La souris reprend la main sur le curseur déplacé aux flèches. Le
+        // déplacement du curseur système par les flèches revient aussi comme un
+        // mouvement, parfois décalé d'un pixel (Windows) : un mouvement qui reste
+        // tout près du curseur clavier n'est que cet écho et ne le remplace pas,
+        // sinon chaque flèche partirait de la position arrondie.
+        let moved =
+            ctx.input(|inp| (inp.pointer.delta() != Vec2::ZERO).then(|| inp.pointer.latest_pos()));
+        if let Some(moved) = moved {
+            let echo = match (self.key_pointer, moved) {
+                (Some((s, p)), Some(m)) if s == i => m.distance(p) <= KEY_ECHO,
+                _ => false,
+            };
+            if !echo {
+                self.key_pointer = None;
+            }
+        }
         // Pendant la confirmation de la pipette seule, plus aucune saisie.
         let confirming = self.close_at.is_some();
         if !confirming {
@@ -1156,7 +1282,11 @@ impl Overlay {
         if self.closing {
             return;
         }
-        let pointer = ctx.pointer_hover_pos();
+        let pointer = match self.key_pointer {
+            Some((s, p)) if s == i => Some(p),
+            Some(_) => None,
+            None => ctx.pointer_hover_pos(),
+        };
         if pointer.is_some() {
             self.hover_screen = Some(i);
         }
@@ -1203,6 +1333,15 @@ impl eframe::App for Overlay {
             return;
         }
         let ctx = ui.ctx().clone();
+        // Windows peut refuser le clavier à la surcouche : Échap est alors lue
+        // directement, en revenant voir régulièrement.
+        if platform::escape_down_without_focus() {
+            self.finish(&ctx, Outcome::Cancelled);
+            return;
+        }
+        if cfg!(windows) {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         if let Some(at) = self.close_at {
             let now = Instant::now();
             if now >= at {
@@ -1255,6 +1394,7 @@ fn help_lines() -> Vec<String> {
         "Glisser : sélectionner une zone  ·  clic : la fenêtre encadrée".into(),
         "Clic tout en haut de l'écran ou sur le bureau : l'écran entier".into(),
         "Poignées : redimensionner  ·  flèches : déplacer (Maj : ×10)".into(),
+        "Sans sélection : flèches : le curseur au pixel près  ·  Espace : premier coin, puis second coin  ·  Entrée : second coin et copier".into(),
         "Molette : zoomer  ·  0 : taille réelle".into(),
         "M : inclure le curseur  ·  C : copier la couleur visée".into(),
         "F : l'écran entier  ·  O : pipette  ·  D : couleurs en hexadécimal ou décimal".into(),

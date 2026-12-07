@@ -20,9 +20,9 @@ use tiny_skia::{
 pub(crate) mod stamp_art;
 
 use crate::model::{
-    Annotation, ArrowStyle, Bounds, BracketSide, BubbleKind, Doc, EndShape, LineStyle, Pt, Rgba,
-    Shape, StepFormat, StepTail, TextAlign, TextStyle, arrow_points, bend_control, bubble_box,
-    label_box, pin_tip, step_label, step_radius, text_padding,
+    Annotation, ArrowStyle, Bounds, BracketSide, BubbleKind, Doc, EndShape, LineStyle, Piece, Pt,
+    Rgba, Shape, StepTail, TextAlign, TextStyle, arrow_points, bend_control, bubble_box, label_box,
+    pin_tip, step_label, step_radius, text_padding,
 };
 
 /// Police des textes et des pastilles (Outfit SemiBold).
@@ -231,23 +231,24 @@ fn draw(
                 pixmap.stroke_path(&path, &paint(color), &dashed(stroke(w), dash), ts, None);
             }
         }
+        Shape::Arrow { style, .. } if style.is_dimension() => draw_dimension(pixmap, ann, ts),
+        Shape::Text { .. } if ann.is_turned() => draw_turned_text(pixmap, ann, source, assets, ts),
         Shape::Arrow {
             from,
             to,
             style,
             bend,
-            ends,
-        } => draw_arrow(
-            pixmap,
-            *from,
-            *to,
-            *style,
-            (*bend, *ends),
-            color,
-            w,
-            dash,
-            ts,
-        ),
+            ..
+        } if ann.labelled().is_some() => {
+            draw_labelled_arrow(pixmap, ann, (*from, *to), *style, *bend, ts);
+        }
+        Shape::Arrow {
+            from,
+            to,
+            style,
+            bend,
+            ..
+        } => draw_arrow(pixmap, *from, *to, *style, *bend, color, w, dash, ts),
         Shape::Rect { a, b, radius } => {
             if let Some(path) = rounded_rect(Bounds::from_corners(*a, *b), *radius) {
                 if let Some(inside) = inside_fill(ann) {
@@ -329,7 +330,8 @@ fn draw(
                 min: at.offset(-px, -py),
                 max: at.offset(tw + px, th + py),
             };
-            if let Some(path) = rounded_rect(b, size * 0.3) {
+            let radius = ann.piece(Piece::Body).radius.unwrap_or(size * 0.3);
+            if let Some(path) = rounded_rect(b, radius) {
                 pixmap.fill_path(&path, &paint(color), FillRule::Winding, ts, None);
             }
             fill_text_block(
@@ -337,7 +339,7 @@ fn draw(
                 *at,
                 &shown,
                 *size,
-                color.contrast(),
+                ann.piece(Piece::Text).paint(color.contrast()),
                 ts_text,
                 Some(tw),
                 ts,
@@ -349,66 +351,146 @@ fn draw(
             size,
             tail,
         } => {
-            let b = bubble_box(
-                *at,
-                text,
-                *size,
-                &crate::fonts::styled(ts_text, &text_size),
-            );
+            let b = ann
+                .bubble_frame(text_size)
+                .unwrap_or_else(|| bubble_box(*at, text, *size, &text_size));
+            // Parties réglées à part (D51) ; sinon le dessin d'avant.
+            let pointer = ann.piece(Piece::Pointer);
+            let pc = pointer.paint(color);
+            // Pointe pleine : elle fait corps avec le cadre (contour commun).
+            let mut solid_tip = None;
             if ann.bubble == BubbleKind::Tail {
-                draw_pointer(
-                    pixmap,
-                    b.center(),
-                    *tail,
-                    (size * 0.9).min(b.width() / 3.0),
-                    color,
+                match ann.bubble_tail {
+                    StepTail::Line | StepTail::Arrow => {
+                        // Le lien part du bord du cadre, vers la pointe.
+                        let c = b.center();
+                        let edge = unit(c, *tail).map_or(0.0, |(ux, uy)| {
+                            let hx = b.width() / 2.0 / ux.abs().max(1e-6);
+                            let hy = b.height() / 2.0 / uy.abs().max(1e-6);
+                            hx.min(hy)
+                        });
+                        draw_step_connector(
+                            pixmap,
+                            c,
+                            *tail,
+                            edge,
+                            ann.bubble_tail,
+                            pc,
+                            w,
+                            pointer,
+                            ts,
+                        );
+                    }
+                    _ => {
+                        let width = pointer.size.unwrap_or((size * 0.9).min(b.width() / 3.0));
+                        solid_tip = pointer_path(b.center(), *tail, width);
+                    }
+                }
+            }
+            let corner =
+                ann.piece(Piece::Body)
+                    .radius
+                    .unwrap_or(if ann.bubble == BubbleKind::Simple {
+                        size * 0.12
+                    } else {
+                        size * 0.45
+                    });
+            let frame = rounded_rect(b, corner);
+            // Contour (aucun par défaut), autour du cadre et de sa pointe.
+            let outline = ann.piece(Piece::Outline);
+            let ow = outline.width.unwrap_or(if outline.color.is_some() {
+                w.max(2.0)
+            } else {
+                0.0
+            });
+            let shapes: Vec<_> = frame.iter().chain(solid_tip.iter()).cloned().collect();
+            outline_union(
+                pixmap,
+                &shapes,
+                outline.paint(color.contrast()),
+                ow,
+                outline.dash.unwrap_or_default(),
+                ts,
+            );
+            let fill = ann.piece(Piece::Body).paint(color);
+            if let Some(tip) = &solid_tip {
+                // Pointe sans réglage : elle suit le fond (opacité comprise). Fond
+                // translucide : la pointe ne se voit pas à travers le cadre.
+                let tip_color = if pointer.color.is_none() && pointer.opacity.is_none() {
+                    fill
+                } else {
+                    pc
+                };
+                let outside = match &frame {
+                    Some(path) if fill.3 < 255 => {
+                        tiny_skia::Mask::new(pixmap.width(), pixmap.height()).map(|mut m| {
+                            m.fill_path(path, FillRule::Winding, true, ts);
+                            m.invert();
+                            m
+                        })
+                    }
+                    _ => None,
+                };
+                pixmap.fill_path(
+                    tip,
+                    &paint(tip_color),
+                    FillRule::Winding,
                     ts,
+                    outside.as_ref(),
                 );
             }
-            let corner = if ann.bubble == BubbleKind::Simple {
-                size * 0.12
-            } else {
-                size * 0.45
-            };
-            if let Some(path) = rounded_rect(b, corner) {
-                pixmap.fill_path(&path, &paint(color), FillRule::Winding, ts, None);
+            if let Some(path) = &frame {
+                pixmap.fill_path(path, &paint(fill), FillRule::Winding, ts, None);
             }
-            fill_text(pixmap, *at, text, *size, color.contrast(), ts_text, ts);
+            // Le texte reste à sa place ; un cadre agrandi l'entoure également.
+            let ink = ann.piece(Piece::Text).paint(color.contrast());
+            fill_text(pixmap, *at, text, *size, ink, ts_text, ts);
         }
         Shape::Step { at, number, tail } => {
-            let r = step_radius(w);
+            let (r, number_size) = ann
+                .step_metrics(text_size)
+                .unwrap_or((step_radius(w), step_radius(w) * 1.15));
+            let pointer = ann.piece(Piece::Pointer);
+            let pc = pointer.paint(color);
             match (ann.step_tail, tail) {
-                (StepTail::Pointer, Some(t)) => draw_pointer(pixmap, *at, *t, r * 1.1, color, ts),
+                (StepTail::Pointer, Some(t)) => {
+                    draw_pointer(pixmap, *at, *t, pointer.size.unwrap_or(r * 1.1), pc, ts);
+                }
                 (StepTail::Line | StepTail::Arrow, Some(t)) => {
-                    draw_step_connector(pixmap, *at, *t, r, ann.step_tail, color, w, ts);
+                    draw_step_connector(pixmap, *at, *t, r, ann.step_tail, pc, w, pointer, ts);
                 }
                 (StepTail::Pin, _) => {
-                    draw_pointer(pixmap, *at, pin_tip(*at, w), r * 1.5, color, ts);
+                    let base = pointer.size.unwrap_or(r * 1.5);
+                    draw_pointer(pixmap, *at, pin_tip(*at, r), base, pc, ts);
                 }
                 _ => {}
             }
             if let Some(circle) = PathBuilder::from_circle(at.x, at.y, r) {
-                pixmap.fill_path(&circle, &paint(color), FillRule::Winding, ts, None);
-                // Liseré contrasté : la pastille reste visible sur un fond de même couleur.
+                let fill = ann.piece(Piece::Body).paint(color);
+                pixmap.fill_path(&circle, &paint(fill), FillRule::Winding, ts, None);
+                // Liseré contrasté : la pastille reste visible sur un fond de même
+                // couleur. Réglable à part (partie « Contour ») ; épaisseur 0 : aucun.
+                let outline = ann.piece(Piece::Outline);
                 let ring = color.contrast();
-                pixmap.stroke_path(
-                    &circle,
-                    &paint(Rgba(ring.0, ring.1, ring.2, 200)),
-                    &stroke((r * 0.12).max(1.5)),
-                    ts,
-                    None,
-                );
+                let ring =
+                    outline.paint(outline.color.unwrap_or(Rgba(ring.0, ring.1, ring.2, 200)));
+                let ow = outline.width.unwrap_or((r * 0.12).max(1.5));
+                if ow > 0.0 {
+                    pixmap.stroke_path(
+                        &circle,
+                        &paint(ring),
+                        &dashed(stroke(ow), outline.dash.unwrap_or_default()),
+                        ts,
+                        None,
+                    );
+                }
             }
             let label = step_label(*number, ann.step_format);
-            let mut size = r * 1.15;
-            let (mut tw, mut th) = text_size(&label, size);
-            // Lettres et chiffres romains peuvent être longs : réduits pour tenir.
-            if ann.step_format != StepFormat::Number && tw > r * 1.6 {
-                size *= r * 1.6 / tw;
-                (tw, th) = text_size(&label, size);
-            }
+            let number_part = ann.piece(Piece::Text);
+            let size = number_size;
+            let (tw, th) = text_size(&label, size);
             let text_at = Pt::new(at.x - tw / 2.0, at.y - th / 2.0);
-            let ink = ann.text_color.unwrap_or_else(|| color.contrast());
+            let ink = number_part.paint(ann.text_color.unwrap_or_else(|| color.contrast()));
             fill_text(
                 pixmap,
                 text_at,
@@ -424,7 +506,7 @@ fn draw(
             radius,
             at,
             zoom,
-        } => draw_magnifier(pixmap, source, *src, *radius, *at, *zoom, color, w, ts),
+        } => draw_magnifier(pixmap, ann, source, *src, *radius, *at, *zoom, ts),
         Shape::Stamp { at, icon, size } => {
             if let Some(button) = icon.strip_prefix(MOUSE_PREFIX) {
                 draw_mouse(pixmap, *at, button, *size, color, ts);
@@ -457,23 +539,60 @@ fn draw(
                 ts,
             );
         }
-        Shape::Label { at, text, size } => draw_label(pixmap, *at, text, *size, color, ts),
+        Shape::Label { at, text, size } => draw_label(pixmap, ann, *at, text, *size, ts),
     }
 }
 
 /// Pointe pleine de `from` (large de `width`) vers `to` : queue des bulles et des
 /// pastilles.
 fn draw_pointer(pixmap: &mut Pixmap, from: Pt, to: Pt, width: f32, color: Rgba, ts: Transform) {
+    if let Some(path) = pointer_path(from, to, width) {
+        pixmap.fill_path(&path, &paint(color), FillRule::Winding, ts, None);
+    }
+}
+
+/// Triangle d'une pointe pleine (voir [`draw_pointer`]).
+fn pointer_path(from: Pt, to: Pt, width: f32) -> Option<tiny_skia::Path> {
     let len = from.dist(to);
     if len < 1.0 {
-        return;
+        return None;
     }
     let (ux, uy) = ((to.x - from.x) / len, (to.y - from.y) / len);
     let half = width / 2.0;
     let left = Pt::new(from.x - uy * half, from.y + ux * half);
     let right = Pt::new(from.x + uy * half, from.y - ux * half);
-    if let Some(path) = triangle(left, to, right) {
-        pixmap.fill_path(&path, &paint(color), FillRule::Winding, ts, None);
+    triangle(left, to, right)
+}
+
+/// Contour de formes pleines qui se touchent (cadre et pointe d'une bulle) : un
+/// trait de `width` autour de leur réunion, tout à l'extérieur, sans trait à la
+/// jonction ni sous un remplissage translucide.
+fn outline_union(
+    pixmap: &mut Pixmap,
+    shapes: &[tiny_skia::Path],
+    color: Rgba,
+    width: f32,
+    dash: LineStyle,
+    ts: Transform,
+) {
+    if width <= 0.0 || color.3 == 0 || shapes.is_empty() {
+        return;
+    }
+    let Some(mut outside) = tiny_skia::Mask::new(pixmap.width(), pixmap.height()) else {
+        return;
+    };
+    for path in shapes {
+        outside.fill_path(path, FillRule::Winding, true, ts);
+    }
+    outside.invert();
+    for path in shapes {
+        pixmap.stroke_path(
+            path,
+            &paint(color),
+            &dashed(stroke(width * 2.0), dash),
+            ts,
+            Some(&outside),
+        );
     }
 }
 
@@ -528,56 +647,18 @@ fn draw_arrow(
     from: Pt,
     to: Pt,
     style: ArrowStyle,
-    (bend, ends): (Option<Pt>, crate::model::DimensionEnds),
+    bend: Option<Pt>,
     color: Rgba,
     width: f32,
     dash: LineStyle,
     ts: Transform,
 ) {
-    let dim = crate::model::Dimension::new(from, to, bend, ends, width);
     let chord = from.dist(to);
     if chord < 0.5 {
         return;
     }
     if style == ArrowStyle::Big {
         draw_big_arrow(pixmap, from, to, color, width, ts);
-        return;
-    }
-    if style.is_dimension() {
-        // Lignes de rappel : fines, de la couleur de la cote, toujours pleines.
-        let thin = stroke((width * 0.5).max(1.0));
-        for [a, b] in dim.extensions() {
-            if let Some(path) = polyline(&[a, b]) {
-                pixmap.stroke_path(&path, &paint(color), &thin, ts, None);
-            }
-        }
-    }
-    if style == ArrowStyle::Dimension {
-        // Cote : comme une double pointe, toujours droite.
-        draw_arrow(
-            pixmap,
-            from,
-            to,
-            ArrowStyle::Double,
-            (None, Default::default()),
-            color,
-            width,
-            dash,
-            ts,
-        );
-        return;
-    }
-    if style == ArrowStyle::Inward {
-        // Cote par l'extérieur : trait prolongé, pointes vers l'intérieur.
-        let [a, b] = dim.line();
-        if let Some(path) = polyline(&[a, b]) {
-            pixmap.stroke_path(&path, &paint(color), &dashed(stroke(width), dash), ts, None);
-        }
-        let head = dim.head;
-        if let Some((ux, uy)) = unit(from, to) {
-            arrow_head(pixmap, from, ux, uy, head, color, width, ts);
-            arrow_head(pixmap, to, -ux, -uy, head, color, width, ts);
-        }
         return;
     }
     let points = arrow_points(from, to, bend);
@@ -615,6 +696,158 @@ fn draw_arrow(
             }
         }
     }
+}
+
+/// Cote : lignes de rappel (à leurs réglages, D45), trait coupé sous le texte,
+/// pointes, puis le texte orienté comme la cote (D44). Sans texte ni réglage des
+/// rappels, le dessin d'avant.
+fn draw_dimension(pixmap: &mut Pixmap, ann: &Annotation, ts: Transform) {
+    let Some((dim, style)) = ann.dimension() else {
+        return;
+    };
+    let (from, to, color, width, dash) = (dim.from, dim.to, ann.color, ann.width, ann.dash);
+    let chord = from.dist(to);
+    if chord < 0.5 {
+        return;
+    }
+    // Lignes de rappel : par défaut fines, de la couleur de la cote, pleines.
+    for (side, [a, b]) in dim.extensions().into_iter().enumerate() {
+        let (lines_color, lines_width, lines_dash) = ann.extension_paint(side);
+        let thin = dashed(stroke(lines_width), lines_dash);
+        if let Some(path) = polyline(&[a, b]) {
+            pixmap.stroke_path(&path, &paint(lines_color), &thin, ts, None);
+        }
+    }
+    let gap = ann.label_gap(text_size);
+    let shaft = dashed(stroke(width), dash);
+    let Some((ux, uy)) = unit(from, to) else {
+        return;
+    };
+    match style {
+        // Cote : comme une double pointe, toujours droite.
+        ArrowStyle::Dimension if gap.is_none() => draw_arrow(
+            pixmap,
+            from,
+            to,
+            ArrowStyle::Double,
+            None,
+            color,
+            width,
+            dash,
+            ts,
+        ),
+        ArrowStyle::Dimension => {
+            // Même pointe qu'une double pointe ; le trait s'arrête dans les pointes.
+            let head = (width * 4.0).max(12.0).min(chord * 0.5);
+            let cut = head * 0.6;
+            if chord > cut * 2.0 {
+                let a = from.offset(ux * cut, uy * cut);
+                let b = to.offset(-ux * cut, -uy * cut);
+                for [p, q] in dim.cut(a, b, gap) {
+                    if let Some(path) = polyline(&[p, q]) {
+                        pixmap.stroke_path(&path, &paint(color), &shaft, ts, None);
+                    }
+                }
+            }
+            arrow_head(pixmap, to, ux, uy, head, color, width, ts);
+            arrow_head(pixmap, from, -ux, -uy, head, color, width, ts);
+        }
+        _ => {
+            // Cote par l'extérieur : trait prolongé, pointes vers l'intérieur.
+            let [a, b] = dim.line();
+            for [p, q] in dim.cut(a, b, gap) {
+                if let Some(path) = polyline(&[p, q]) {
+                    pixmap.stroke_path(&path, &paint(color), &shaft, ts, None);
+                }
+            }
+            arrow_head(pixmap, from, ux, uy, dim.head, color, width, ts);
+            arrow_head(pixmap, to, -ux, -uy, dim.head, color, width, ts);
+        }
+    }
+    draw_arrow_label(pixmap, ann, ts);
+}
+
+/// Texte d'une flèche (cote ou non), orienté comme elle sauf angle choisi.
+fn draw_arrow_label(pixmap: &mut Pixmap, ann: &Annotation, ts: Transform) {
+    // Texte transparent (saisie en cours dans l'éditeur) : seulement la place.
+    if let (Some(label), Some(b)) = (ann.labelled(), ann.label_box(text_size))
+        && ann.label_color().3 > 0
+    {
+        let rot = Transform::from_rotate_at(b.angle.to_degrees(), b.center.x, b.center.y);
+        if let Some(path) =
+            text_path_in(b.top_left(), &label.text, label.size, &ann.text_style, None)
+                .and_then(|p| p.transform(rot))
+        {
+            draw_text_path(
+                pixmap,
+                &path,
+                label.size,
+                ann.label_color(),
+                &ann.text_style,
+                ts,
+            );
+        }
+    }
+}
+
+/// Flèche (pas une cote) avec un texte : droite et posée sur le trait, le trait
+/// s'interrompt sous le texte ; courbée, grosse ou texte à côté, la flèche telle
+/// quelle. Puis le texte.
+fn draw_labelled_arrow(
+    pixmap: &mut Pixmap,
+    ann: &Annotation,
+    (from, to): (Pt, Pt),
+    style: ArrowStyle,
+    bend: Option<Pt>,
+    ts: Transform,
+) {
+    let (color, width, dash) = (ann.color, ann.width, ann.dash);
+    let gap = if bend.is_none() && style != ArrowStyle::Big {
+        ann.label_gap(text_size)
+    } else {
+        None
+    };
+    let chord = from.dist(to);
+    match (gap, unit(from, to), ann.label_line()) {
+        (Some(gap), Some((ux, uy)), Some(line)) if chord >= 0.5 => {
+            let head = (width * 4.0).max(12.0).min(chord * 0.5);
+            let at_start = style == ArrowStyle::Double;
+            let at_end = matches!(style, ArrowStyle::Simple | ArrowStyle::Double);
+            let trim = head * 0.6;
+            let a = if at_start {
+                from.offset(ux * trim, uy * trim)
+            } else {
+                from
+            };
+            let b = if at_end {
+                to.offset(-ux * trim, -uy * trim)
+            } else {
+                to
+            };
+            let shaft = dashed(stroke(width), dash);
+            for [p, q] in line.cut(a, b, Some(gap)) {
+                if let Some(path) = polyline(&[p, q]) {
+                    pixmap.stroke_path(&path, &paint(color), &shaft, ts, None);
+                }
+            }
+            if at_end {
+                arrow_head(pixmap, to, ux, uy, head, color, width, ts);
+            }
+            if at_start {
+                arrow_head(pixmap, from, -ux, -uy, head, color, width, ts);
+            }
+            if style == ArrowStyle::Connector {
+                let r = (width * 1.4).max(4.0);
+                for p in [from, to] {
+                    if let Some(dot) = PathBuilder::from_circle(p.x, p.y, r) {
+                        pixmap.fill_path(&dot, &paint(color), FillRule::Winding, ts, None);
+                    }
+                }
+            }
+        }
+        _ => draw_arrow(pixmap, from, to, style, bend, color, width, dash, ts),
+    }
+    draw_arrow_label(pixmap, ann, ts);
 }
 
 /// Grosse flèche pleine, effilée vers la queue (toujours droite).
@@ -656,20 +889,31 @@ fn draw_big_arrow(pixmap: &mut Pixmap, from: Pt, to: Pt, color: Rgba, width: f32
 #[allow(clippy::too_many_arguments)]
 fn draw_magnifier(
     pixmap: &mut Pixmap,
+    ann: &Annotation,
     source: Option<&Pixmap>,
     src: Pt,
     radius: f32,
     at: Pt,
     zoom: f32,
-    color: Rgba,
-    width: f32,
     ts: Transform,
 ) {
+    let (color, width) = (ann.color, ann.width);
     let lens = radius * zoom;
-    let thin = stroke((width * 0.5).max(1.0));
-    // Repère sur la zone grossie, et lien jusqu'à la loupe.
+    // Repère sur la zone grossie, et lien jusqu'à la loupe : fins par défaut, chacun
+    // réglable à part (D51).
+    let thin = |p: Piece| {
+        let part = ann.piece(p);
+        (
+            paint(part.paint(color)),
+            dashed(
+                stroke(part.width.unwrap_or((width * 0.5).max(1.0))),
+                part.dash.unwrap_or_default(),
+            ),
+        )
+    };
     if let Some(ring) = PathBuilder::from_circle(src.x, src.y, radius) {
-        pixmap.stroke_path(&ring, &paint(color), &thin, ts, None);
+        let (p, s) = thin(Piece::Source);
+        pixmap.stroke_path(&ring, &p, &s, ts, None);
     }
     if let Some((ux, uy)) = unit(src, at)
         && src.dist(at) > radius + lens
@@ -677,7 +921,8 @@ fn draw_magnifier(
         let a = src.offset(ux * radius, uy * radius);
         let b = at.offset(-ux * lens, -uy * lens);
         if let Some(path) = polyline(&[a, b]) {
-            pixmap.stroke_path(&path, &paint(color), &thin, ts, None);
+            let (p, s) = thin(Piece::Link);
+            pixmap.stroke_path(&path, &p, &s, ts, None);
         }
     }
     let Some(disc) = PathBuilder::from_circle(at.x, at.y, lens) else {
@@ -704,7 +949,14 @@ fn draw_magnifier(
         // Dessin de l'ombre : seule la forme compte.
         None => pixmap.fill_path(&disc, &paint(color), FillRule::Winding, ts, None),
     }
-    pixmap.stroke_path(&disc, &paint(color), &stroke(width), ts, None);
+    let lens_dash = ann.piece(Piece::Body).dash.unwrap_or_default();
+    pixmap.stroke_path(
+        &disc,
+        &paint(color),
+        &dashed(stroke(width), lens_dash),
+        ts,
+        None,
+    );
 }
 
 /// Tampon : une icône Lucide de côté `size`, centrée sur `at`, avec un liseré
@@ -897,18 +1149,88 @@ fn draw_text_block(
     ts: Transform,
 ) {
     if let Some(path) = text_path_in(at, text, size, style, block) {
-        if style.glow.is_none() && style.has_outline() {
-            let halo = color.contrast();
-            pixmap.stroke_path(
-                &path,
-                &paint(Rgba(halo.0, halo.1, halo.2, 220)),
-                &stroke((size * 0.12).max(1.5)),
-                ts,
-                None,
-            );
-        }
-        paint_text(pixmap, &path, size, color, style, ts);
+        draw_text_path(pixmap, &path, size, color, style, ts);
     }
+}
+
+/// Texte tourné : dessiné droit dans un calque à part (fond, contour et lueur
+/// compris), posé ensuite tourné autour de son centre.
+fn draw_turned_text(
+    pixmap: &mut Pixmap,
+    ann: &Annotation,
+    source: Option<&Pixmap>,
+    assets: Option<&Path>,
+    ts: Transform,
+) {
+    let Some(turn) = ann.text_turn(text_size) else {
+        return;
+    };
+    let size = match ann.shape {
+        Shape::Text { size, .. } => size,
+        _ => return,
+    };
+    // Marge pour la lueur et le contour.
+    let margin = (size * 0.6).max(4.0);
+    let left = turn.center.x - turn.width / 2.0 - margin;
+    let top = turn.center.y - turn.height / 2.0 - margin;
+    let (w, h) = (
+        (turn.width + 2.0 * margin).ceil().max(1.0) as u32,
+        (turn.height + 2.0 * margin).ceil().max(1.0) as u32,
+    );
+    let Some(mut layer) = Pixmap::new(w, h) else {
+        return;
+    };
+    let straight = Annotation {
+        rotation: 0.0,
+        ..ann.clone()
+    };
+    draw(
+        &mut layer,
+        &straight,
+        source,
+        assets,
+        Transform::from_translate(-left, -top),
+    );
+    let place = ts
+        .pre_concat(Transform::from_rotate_at(
+            ann.rotation,
+            turn.center.x,
+            turn.center.y,
+        ))
+        .pre_translate(left, top);
+    pixmap.draw_pixmap(
+        0,
+        0,
+        layer.as_ref(),
+        &PixmapPaint {
+            quality: FilterQuality::Bicubic,
+            ..PixmapPaint::default()
+        },
+        place,
+        None,
+    );
+}
+
+/// Contour éventuel (voir [`draw_text_block`]) puis le texte, d'après son tracé.
+fn draw_text_path(
+    pixmap: &mut Pixmap,
+    path: &tiny_skia::Path,
+    size: f32,
+    color: Rgba,
+    style: &TextStyle,
+    ts: Transform,
+) {
+    if style.glow.is_none() && style.has_outline() {
+        let halo = color.contrast();
+        pixmap.stroke_path(
+            path,
+            &paint(Rgba(halo.0, halo.1, halo.2, 220)),
+            &stroke((size * 0.12).max(1.5)),
+            ts,
+            None,
+        );
+    }
+    paint_text(pixmap, path, size, color, style, ts);
 }
 
 fn fill_text(
@@ -1168,7 +1490,7 @@ fn draw_outside(pixmap: &mut Pixmap, ann: &Annotation) {
     }
     let level = ann.fill_amount();
     if level < 0.0 {
-        let c = ann.color;
+        let c = ann.piece(Piece::Fill).paint(ann.color);
         let alpha = (f32::from(c.3) * -level).round() as u8;
         let outside = paint(Rgba(c.0, c.1, c.2, alpha));
         pixmap.fill_path(
@@ -1186,7 +1508,7 @@ fn draw_outside(pixmap: &mut Pixmap, ann: &Annotation) {
 fn inside_fill(ann: &Annotation) -> Option<Rgba> {
     let level = ann.fill_amount();
     (level > 0.0).then(|| {
-        let c = ann.color;
+        let c = ann.piece(Piece::Fill).paint(ann.color);
         Rgba(c.0, c.1, c.2, (f32::from(c.3) * level).round() as u8)
     })
 }
@@ -1245,12 +1567,14 @@ fn draw_step_connector(
     kind: StepTail,
     color: Rgba,
     width: f32,
+    part: crate::model::PartStyle,
     ts: Transform,
 ) {
     let Some((ux, uy)) = unit(at, tail) else {
         return;
     };
-    let line_w = (width * 0.6).max(2.0);
+    let line_w = part.width.unwrap_or((width * 0.6).max(2.0));
+    let dash = part.dash.unwrap_or_default();
     let head = (line_w * 4.0).max(12.0).min(at.dist(tail) * 0.5);
     let start = at.offset(ux * r, uy * r);
     let end = if kind == StepTail::Arrow {
@@ -1261,7 +1585,13 @@ fn draw_step_connector(
     if at.dist(tail) > r
         && let Some(path) = polyline(&[start, end])
     {
-        pixmap.stroke_path(&path, &paint(color), &stroke(line_w), ts, None);
+        pixmap.stroke_path(
+            &path,
+            &paint(color),
+            &dashed(stroke(line_w), dash),
+            ts,
+            None,
+        );
     }
     if kind == StepTail::Arrow {
         arrow_head(pixmap, tail, ux, uy, head, color, line_w, ts);
@@ -1344,6 +1674,43 @@ fn draw_polygon(
 }
 
 /// Accolade inscrite dans `b`, pointe du côté `side`.
+/// Accolade en ligne brisée (courbes découpées en petits segments), pour l'aperçu
+/// pendant le tracé.
+pub fn bracket_points(b: Bounds, side: BracketSide) -> Vec<Pt> {
+    use tiny_skia::PathSegment;
+    let Some(path) = bracket_path(b, side) else {
+        return Vec::new();
+    };
+    const STEPS: usize = 8;
+    let mut out: Vec<Pt> = Vec::new();
+    let mut last = Pt::default();
+    for seg in path.segments() {
+        match seg {
+            PathSegment::MoveTo(p) | PathSegment::LineTo(p) => {
+                last = Pt::new(p.x, p.y);
+                out.push(last);
+            }
+            PathSegment::QuadTo(c, e) => {
+                for k in 1..=STEPS {
+                    let t = k as f32 / STEPS as f32;
+                    let u = 1.0 - t;
+                    out.push(Pt::new(
+                        u * u * last.x + 2.0 * u * t * c.x + t * t * e.x,
+                        u * u * last.y + 2.0 * u * t * c.y + t * t * e.y,
+                    ));
+                }
+                last = Pt::new(e.x, e.y);
+            }
+            PathSegment::CubicTo(_, _, e) => {
+                last = Pt::new(e.x, e.y);
+                out.push(last);
+            }
+            PathSegment::Close => {}
+        }
+    }
+    out
+}
+
 fn bracket_path(b: Bounds, side: BracketSide) -> Option<tiny_skia::Path> {
     // Tracé dans un repère (u le long de l'accolade, v vers la pointe), puis placé.
     let vertical = matches!(side, BracketSide::Left | BracketSide::Right);
@@ -1454,18 +1821,30 @@ fn draw_image(
 
 /// Tampon texte : capitales en gras dans un cadre arrondi, à la manière d'un tampon
 /// encreur.
-fn draw_label(pixmap: &mut Pixmap, at: Pt, text: &str, size: f32, color: Rgba, ts: Transform) {
+fn draw_label(pixmap: &mut Pixmap, ann: &Annotation, at: Pt, text: &str, size: f32, ts: Transform) {
+    let color = ann.color;
     let b = label_box(at, text, size, &text_size);
-    if let Some(frame) = rounded_rect(b, size * 0.3) {
+    let body = ann.piece(Piece::Body);
+    if let Some(frame) = rounded_rect(b, body.radius.unwrap_or(size * 0.3)) {
         pixmap.fill_path(
             &frame,
-            &paint(Rgba(255, 255, 255, 150)),
+            &paint(ann.piece(Piece::Fill).paint(Rgba(255, 255, 255, 150))),
             FillRule::Winding,
             ts,
             None,
         );
-        pixmap.stroke_path(&frame, &paint(color), &stroke(size * 0.12), ts, None);
+        let frame_w = body.width.unwrap_or(size * 0.12);
+        if frame_w > 0.0 {
+            pixmap.stroke_path(
+                &frame,
+                &paint(color),
+                &dashed(stroke(frame_w), body.dash.unwrap_or_default()),
+                ts,
+                None,
+            );
+        }
     }
+    let color = ann.piece(Piece::Text).paint(color);
     let (tw, th) = text_size(text, size);
     let style = TextStyle {
         bold: true,
@@ -1720,6 +2099,7 @@ mod tests {
     use image::Rgba as Px;
 
     use super::*;
+    use crate::model::StepFormat;
     use crate::ui::icons;
 
     fn white(w: u32, h: u32) -> RgbaImage {
@@ -2564,5 +2944,201 @@ mod tests {
         assert_eq!(text(None), text(Some(true)));
         // Sans contour : aucun pixel clair.
         assert_eq!(whites(&text(Some(false))), 0);
+    }
+
+    #[test]
+    fn shape_pieces_are_drawn_with_their_own_settings() {
+        use crate::model::{PartStyle, Piece};
+        let base = RgbaImage::from_pixel(300, 200, image::Rgba([255, 255, 255, 255]));
+        let (red, blue, green) = (
+            Rgba::rgb(220, 0, 0),
+            Rgba::rgb(0, 0, 220),
+            Rgba::rgb(0, 200, 0),
+        );
+        let reddish = |p: &image::Rgba<u8>| p[0] > 150 && p[1] < 100 && p[2] < 100;
+        let bluish = |p: &image::Rgba<u8>| p[2] > 150 && p[0] < 100 && p[1] < 100;
+        let greenish = |p: &image::Rgba<u8>| p[1] > 150 && p[0] < 100 && p[2] < 100;
+        // Bulle rouge, pointe bleue (vers le bas à droite).
+        let mut bubble = Annotation::new(
+            Shape::Bubble {
+                at: Pt::new(20.0, 20.0),
+                text: "ab".into(),
+                size: 20.0,
+                tail: Pt::new(200.0, 180.0),
+            },
+            red,
+            3.0,
+        );
+        // Un point de la pointe, à mi-chemin entre le centre de la bulle et le bout.
+        let c = bubble_box(Pt::new(20.0, 20.0), "ab", 20.0, &text_size).center();
+        let mid = c.lerp(Pt::new(200.0, 180.0), 0.5);
+        let (mx, my) = (mid.x.round() as u32, mid.y.round() as u32);
+        let before = render(&base, std::slice::from_ref(&bubble));
+        assert!(
+            reddish(before.get_pixel(mx, my)),
+            "pointe de la couleur de la bulle"
+        );
+        bubble.piece_mut(Piece::Pointer).color = Some(blue);
+        let out = render(&base, std::slice::from_ref(&bubble));
+        assert!(bluish(out.get_pixel(mx, my)), "pointe bleue");
+        assert!(reddish(out.get_pixel(22, 22)), "cadre resté rouge");
+        // Rectangle à contour rouge, rempli de vert.
+        let mut rect = Annotation::new(
+            Shape::Rect {
+                a: Pt::new(50.0, 50.0),
+                b: Pt::new(150.0, 150.0),
+                radius: 0.0,
+            },
+            red,
+            4.0,
+        );
+        rect.fill_level = 1.0;
+        rect.pieces.insert(
+            Piece::Fill,
+            PartStyle {
+                color: Some(green),
+                ..PartStyle::default()
+            },
+        );
+        let out = render(&base, std::slice::from_ref(&rect));
+        assert!(
+            greenish(out.get_pixel(100, 100)),
+            "{:?}",
+            out.get_pixel(100, 100)
+        );
+        assert!(reddish(out.get_pixel(50, 100)));
+        // Une partie revenue à ses défauts disparaît du fichier.
+        rect.piece_mut(Piece::Fill).color = None;
+        rect.tidy_pieces();
+        assert!(!serde_json::to_string(&rect).unwrap().contains("pieces"));
+    }
+
+    #[test]
+    fn bubble_and_step_outlines_and_links_are_their_own() {
+        use crate::model::Piece;
+        let base = RgbaImage::from_pixel(300, 200, image::Rgba([255, 255, 255, 255]));
+        let (red, blue) = (Rgba::rgb(220, 0, 0), Rgba::rgb(0, 0, 220));
+        let reddish = |p: &image::Rgba<u8>| p[0] > 150 && p[1] < 100 && p[2] < 100;
+        let bluish = |p: &image::Rgba<u8>| p[2] > 150 && p[0] < 100 && p[1] < 100;
+        let white = |p: &image::Rgba<u8>| p[0] > 240 && p[1] > 240 && p[2] > 240;
+        let mut bubble = Annotation::new(
+            Shape::Bubble {
+                at: Pt::new(60.0, 60.0),
+                text: "ab".into(),
+                size: 20.0,
+                tail: Pt::new(250.0, 180.0),
+            },
+            red,
+            3.0,
+        );
+        bubble.box_size = Some((120.0, 80.0));
+        let b = bubble.bubble_frame(text_size).unwrap();
+        let (left, mid_y) = (b.min.x, b.center().y);
+        // Sans contour : rien autour du cadre agrandi, qui est bien rempli.
+        let out = render(&base, std::slice::from_ref(&bubble));
+        assert!(white(out.get_pixel(left as u32 - 3, mid_y as u32)));
+        assert!(reddish(out.get_pixel(left as u32 + 3, mid_y as u32)));
+        // Contour bleu de 4 px, tout à l'extérieur ; fond à 0 % : vide.
+        bubble.piece_mut(Piece::Outline).color = Some(blue);
+        bubble.piece_mut(Piece::Outline).width = Some(4.0);
+        bubble.piece_mut(Piece::Body).opacity = Some(0.0);
+        let out = render(&base, std::slice::from_ref(&bubble));
+        assert!(bluish(out.get_pixel(left as u32 - 2, mid_y as u32)));
+        assert!(
+            white(out.get_pixel(left as u32 + 6, mid_y as u32)),
+            "fond vide"
+        );
+        // Lien en flèche : un trait bleu jusqu'au bout, plus de pointe pleine.
+        bubble.bubble_tail = StepTail::Arrow;
+        bubble.piece_mut(Piece::Pointer).color = Some(blue);
+        let out = render(&base, std::slice::from_ref(&bubble));
+        let near_tip = b.center().lerp(Pt::new(250.0, 180.0), 0.9);
+        assert!(bluish(out.get_pixel(near_tip.x as u32, near_tip.y as u32)));
+        // Pastille : liseré retiré (épaisseur 0), disque à sa taille choisie.
+        let mut step = Annotation::new(
+            Shape::Step {
+                at: Pt::new(150.0, 100.0),
+                number: 1,
+                tail: None,
+            },
+            red,
+            4.0,
+        );
+        step.box_size = Some((60.0, 60.0));
+        let out = render(&base, std::slice::from_ref(&step));
+        assert!(reddish(out.get_pixel(150, 73)), "disque de 30 px de rayon");
+        assert!(!reddish(out.get_pixel(150, 69)));
+        step.piece_mut(Piece::Outline).color = Some(blue);
+        step.piece_mut(Piece::Outline).width = Some(6.0);
+        let out = render(&base, std::slice::from_ref(&step));
+        assert!(bluish(out.get_pixel(150, 70)), "liseré bleu sur le bord");
+    }
+
+    #[test]
+    fn bracket_preview_follows_the_drawn_bracket() {
+        use crate::model::BracketSide;
+        let b = Bounds::from_corners(Pt::new(10.0, 0.0), Pt::new(30.0, 100.0));
+        let pts = bracket_points(b, BracketSide::Left);
+        assert!(pts.len() > 10, "courbes découpées");
+        // De haut en bas, sur le bord droit ; la pointe touche le bord gauche au milieu.
+        assert_eq!((pts[0].x, pts[0].y), (30.0, 0.0));
+        let last = pts[pts.len() - 1];
+        assert_eq!((last.x, last.y), (30.0, 100.0));
+        let tip = pts.iter().min_by(|p, q| p.x.total_cmp(&q.x)).unwrap();
+        assert!((tip.x - 10.0).abs() < 0.01 && (tip.y - 50.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn dimension_parts_and_label_are_drawn() {
+        use crate::model::{ArrowStyle, DimensionEnds, DimensionLabel};
+        let base = RgbaImage::from_pixel(200, 120, image::Rgba([255, 255, 255, 255]));
+        let (red, blue) = (Rgba::rgb(220, 0, 0), Rgba::rgb(0, 0, 220));
+        let mut a = Annotation::new(
+            Shape::Arrow {
+                from: Pt::new(20.0, 40.0),
+                to: Pt::new(180.0, 40.0),
+                style: ArrowStyle::Dimension,
+                bend: None,
+                ends: DimensionEnds::default(),
+            },
+            red,
+            3.0,
+        );
+        let reddish = |p: &image::Rgba<u8>| p[0] > 150 && p[2] < 120;
+        let bluish = |p: &image::Rgba<u8>| p[2] > 150 && p[0] < 120;
+        // Sans texte ni réglage : le dessin d'avant, rappels de la couleur de la flèche.
+        let plain = render(&base, std::slice::from_ref(&a));
+        assert!(reddish(plain.get_pixel(100, 40)));
+        assert!(reddish(plain.get_pixel(20, 60)));
+        // Rappels en bleu, la flèche reste rouge.
+        a.extension_style.color = Some(blue);
+        let out = render(&base, std::slice::from_ref(&a));
+        assert!(bluish(out.get_pixel(20, 60)));
+        assert!(reddish(out.get_pixel(100, 40)));
+        // Texte bleu posé sur le trait : le trait s'interrompt de part et d'autre.
+        let mut label = DimensionLabel::new(20.0);
+        label.text = "88".into();
+        label.color = Some(blue);
+        a.dimension_label = Some(label);
+        a.text_style.outline = Some(false);
+        let out = render(&base, std::slice::from_ref(&a));
+        let w = text_size("88", 20.0).0;
+        let beside = (100.0 - w / 2.0 - 3.0) as u32;
+        assert_eq!(out.get_pixel(beside, 40).0[..3], [255, 255, 255]);
+        assert!(reddish(out.get_pixel(40, 40)));
+        let blues = out.pixels().filter(|p| bluish(p) && p[1] < 80).count();
+        assert!(blues > 200, "{blues}");
+        // Texte transparent (saisie en cours, avec contour demandé) : le trait garde
+        // sa place libre, sans rien dessiner dedans.
+        let label = a.dimension_label.as_mut().unwrap();
+        label.color = Some(Rgba(0, 0, 0, 0));
+        a.text_style.outline = Some(true);
+        let typing = render(&base, std::slice::from_ref(&a));
+        assert_eq!(typing.get_pixel(beside, 40).0[..3], [255, 255, 255]);
+        for x in (100.0 - w / 2.0) as u32..(100.0 + w / 2.0) as u32 {
+            for y in 25..55 {
+                assert_eq!(typing.get_pixel(x, y).0[..3], [255, 255, 255], "{x},{y}");
+            }
+        }
     }
 }

@@ -131,8 +131,14 @@ enum Drag {
 /// Texte en cours de saisie : texte simple (sur fond ou non) ou bulle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TextKind {
-    Plain { boxed: bool },
-    Bubble { tail: Pt },
+    Plain {
+        boxed: bool,
+    },
+    Bubble {
+        tail: Pt,
+    },
+    /// Texte d'une cote (D44) : l'annotation `index` de la saisie.
+    Label,
 }
 
 /// Texte en cours de saisie, posé sur l'image.
@@ -172,6 +178,11 @@ pub(crate) struct Editor {
     prefs_path: PathBuf,
     selected: Option<usize>,
     drag: Option<Drag>,
+    /// La zone suit les annotations (`fit_canvas`) : seulement après une
+    /// modification, pour qu'une capture ouverte reste telle qu'enregistrée.
+    fit_armed: bool,
+    /// Dernier déplacement au clavier (un seul ⌘Z pour une suite d'appuis).
+    nudged_at: Option<std::time::Instant>,
     text: Option<TextEditing>,
     texture: Option<TextureHandle>,
     /// Tampon ou image en cours de glissement, rendu seul à la taille de l'écran
@@ -181,6 +192,9 @@ pub(crate) struct Editor {
     composite: Option<RgbaImage>,
     /// Annotations absentes du rendu affiché, `None` : à refaire.
     rendered: Option<Vec<usize>>,
+    /// Texte de cote en cours de saisie lors du dernier rendu : le trait s'écarte
+    /// sous lui, il faut refaire le rendu quand il change.
+    rendered_label: Option<String>,
     /// `None` : image ajustée à la fenêtre.
     zoom: Option<f32>,
     status: Option<(String, Instant)>,
@@ -210,11 +224,22 @@ pub(crate) struct Editor {
     validate_with_path: bool,
     /// Barres d'outils et d'options compactes (taille d'origine).
     compact_bars: bool,
+    /// Barre d'options : hauteur réservée (une ligne, la plus haute vue) et hauteur
+    /// de tout son contenu au dernier passage. Les lignes en plus passent par-dessus
+    /// l'image, en glissant, au lieu de la décaler.
+    options_row_h: f32,
+    options_full_h: f32,
+    /// Hauteur des lignes de la barre d'options qui débordent sur la zone du dessous
+    /// (glissement en cours compris) : la barre d'outils en colonne descend d'autant.
+    options_overhang: f32,
     /// Place de la barre d'outils.
     toolbar_side: prefs::ToolbarSide,
     /// Position d'« Options de dessin » à l'image précédente (gardée pendant qu'on
     /// tire un de ses curseurs).
     options_pos: Option<egui::Pos2>,
+    /// Décalage donné à la main à la fenêtre d'options, pour quelle forme et quelle
+    /// partie : elle reste à côté du carré, décalée d'autant.
+    options_offset: (Option<(usize, frame::Part)>, egui::Vec2),
     /// Barre d'outils à gauche ou à droite : taille d'un bouton d'outil (mesurée)
     /// et nombre de colonnes.
     tool_cell: egui::Vec2,
@@ -256,6 +281,8 @@ pub(crate) struct Editor {
     frame_start: Option<(usize, Annotation)>,
     /// « Options de dessin » ouvertes pour cette annotation.
     drawing_options: Option<usize>,
+    /// Élément réglé par « Options de dessin » (une partie d'une cote, ou tout).
+    drawing_part: frame::Part,
     /// Un curseur des options est tiré (un seul pas d'annulation).
     options_editing: bool,
     /// Les options de la barre sont dessinées dans « Options de dessin ».
@@ -263,7 +290,7 @@ pub(crate) struct Editor {
     /// Taille S / M / L et échelle des tampons à la dernière application du style :
     /// tant qu'elles ne changent pas, changer de couleur garde la taille de
     /// l'annotation.
-    size_seen: (tools::Size, f32),
+    size_seen: (tools::Size, f32, Option<f32>, Option<f32>),
     /// S / M / L cliqué : la taille s'applique même si c'est déjà la courante.
     force_size: bool,
 }
@@ -279,7 +306,12 @@ impl Editor {
         let prefs_path = Prefs::path(&store);
         let prefs = Prefs::load(&prefs_path);
         let saved_doc = doc.clone();
-        let size_seen = (prefs.style.size, prefs.style.stamp_factor());
+        let size_seen = (
+            prefs.style.size,
+            prefs.style.stamp_factor(),
+            prefs.style.custom_stroke,
+            prefs.style.custom_text,
+        );
         // Liste des polices de l'ordinateur lue en tâche de fond (D14).
         crate::fonts::warm_up();
         Self {
@@ -296,11 +328,14 @@ impl Editor {
             prefs_path,
             selected: None,
             drag: None,
+            fit_armed: false,
+            nudged_at: None,
             text: None,
             texture: None,
             sprite: None,
             composite: None,
             rendered: None,
+            rendered_label: None,
             zoom: None,
             status: None,
             last_export: None,
@@ -317,8 +352,12 @@ impl Editor {
             tool_presets: prefs.tool_presets,
             validate_with_path: prefs.validate_with_path,
             compact_bars: prefs.compact_bars,
+            options_row_h: 0.0,
+            options_full_h: 0.0,
+            options_overhang: 0.0,
             toolbar_side: prefs.toolbar_side,
             options_pos: None,
+            options_offset: (None, egui::Vec2::ZERO),
             tool_cell: vec2(52.0, 40.0),
             toolbar_cols: 1,
             font_filter: String::new(),
@@ -341,6 +380,7 @@ impl Editor {
             popup_frame: 0,
             frame_start: None,
             drawing_options: None,
+            drawing_part: frame::Part::Whole,
             options_editing: false,
             in_drawing_options: false,
             size_seen,
@@ -373,6 +413,8 @@ impl Editor {
 
     /// À appeler avant toute modification des annotations.
     fn checkpoint(&mut self) {
+        self.fit_armed = true;
+        self.nudged_at = None;
         let snapshot = self.snapshot();
         self.undo.push(snapshot);
         if self.undo.len() > UNDO_LIMIT {
@@ -398,6 +440,7 @@ impl Editor {
     /// Si les retouches diffèrent, l'image de travail est recalculée depuis
     /// l'original. `Err` (original illisible) : rien n'a changé.
     fn restore(&mut self, snapshot: Snapshot) -> Result<Snapshot, Snapshot> {
+        self.nudged_at = None;
         let current = self.snapshot();
         if snapshot.edits != self.doc.edits {
             match history::read_png(&self.path) {
@@ -442,6 +485,8 @@ impl Editor {
         if let Some(i) = self.selected {
             let ann = self.doc.annotations[i].clone();
             self.style.adopt(&ann);
+            self.style.adopt_sizes(&ann, self.density);
+            self.sync_size_seen();
             self.hex_input = self.style.color.hex();
         }
     }
@@ -495,6 +540,17 @@ impl Editor {
 
     /// Le style vient de changer : il s'applique aussi à l'annotation sélectionnée
     /// (et au texte en cours de saisie).
+    /// Tailles courantes notées comme vues : le prochain changement de style ne
+    /// les réapplique pas à la sélection (elles viennent d'elle).
+    fn sync_size_seen(&mut self) {
+        self.size_seen = (
+            self.style.size,
+            self.style.stamp_factor(),
+            self.style.custom_stroke,
+            self.style.custom_text,
+        );
+    }
+
     fn style_changed(&mut self) {
         self.hex_input = self.style.color.hex();
         let m = self.metrics();
@@ -518,7 +574,12 @@ impl Editor {
             return;
         };
         let mut new = ann.clone();
-        let now = (self.style.size, self.style.stamp_factor());
+        let now = (
+            self.style.size,
+            self.style.stamp_factor(),
+            self.style.custom_stroke,
+            self.style.custom_text,
+        );
         let keep = !std::mem::take(&mut self.force_size) && self.size_seen == now;
         self.size_seen = now;
         if keep {
@@ -526,6 +587,7 @@ impl Editor {
         } else {
             self.style.apply(&mut new, m);
         }
+        self.style.apply_parts(&mut new);
         if &new != ann {
             self.checkpoint();
             self.doc.annotations[i] = new;
@@ -649,6 +711,33 @@ impl Editor {
                     .clone()
                     .unwrap_or_else(|| self.style.annotate(Shape::Pen { points: Vec::new() }, m)),
             },
+            Some(ann) if ann.dimension_label.is_some() => {
+                let label = ann
+                    .dimension_label
+                    .clone()
+                    .unwrap_or_else(|| crate::model::DimensionLabel::new(m.text));
+                let center = ann.label_line().map_or(at, |d| d.label_center(&label));
+                let measure = crate::fonts::styled(&ann.text_style, &render::text_size);
+                let (w, h) = measure(
+                    if label.text.is_empty() {
+                        "Texte"
+                    } else {
+                        &label.text
+                    },
+                    label.size,
+                );
+                TextEditing {
+                    index,
+                    at: center.offset(-w / 2.0, -h / 2.0),
+                    text: label.text,
+                    size: label.size,
+                    color: ann.label_color(),
+                    shadow: ann.shadow,
+                    kind: TextKind::Label,
+                    focus: true,
+                    template: ann,
+                }
+            }
             _ => TextEditing {
                 index: None,
                 at,
@@ -672,6 +761,7 @@ impl Editor {
                             size: m.text,
                             tail,
                         },
+                        TextKind::Label => Shape::Pen { points: Vec::new() },
                     },
                     m,
                 ),
@@ -687,6 +777,10 @@ impl Editor {
         let Some(edit) = self.text.take() else { return };
         self.rendered = None;
         let text = edit.text.trim_end().to_owned();
+        if edit.kind == TextKind::Label {
+            self.commit_label(edit, text);
+            return;
+        }
         let shape = match edit.kind {
             TextKind::Plain { boxed } => Shape::Text {
                 at: edit.at,
@@ -700,6 +794,7 @@ impl Editor {
                 size: edit.size,
                 tail,
             },
+            TextKind::Label => return,
         };
         let mut ann = Annotation::new(shape, edit.color, self.metrics().stroke);
         ann.shadow = edit.shadow;
@@ -708,10 +803,15 @@ impl Editor {
         ann.text_style = edit.template.text_style;
         if matches!(ann.shape, Shape::Text { .. }) {
             ann.text_width = edit.template.text_width;
+            ann.rotation = edit.template.rotation;
         }
         if matches!(ann.shape, Shape::Bubble { .. }) {
             ann.bubble = edit.template.bubble;
+            ann.bubble_tail = edit.template.bubble_tail;
+            ann.box_size = edit.template.box_size;
         }
+        // Parties réglées à part (D51) : celles du texte modifié, ou du style.
+        ann.pieces = edit.template.pieces.clone();
         match edit.index {
             Some(i) if i < self.doc.annotations.len() => {
                 if self.doc.annotations[i] != ann {
@@ -731,6 +831,31 @@ impl Editor {
             }
             _ => {}
         }
+    }
+
+    /// Termine la saisie du texte d'une cote : texte, taille, couleur (gardée
+    /// « comme la flèche » tant qu'on ne la change pas) et options du texte.
+    fn commit_label(&mut self, edit: TextEditing, text: String) {
+        let Some(i) = edit.index else { return };
+        let Some(ann) = self.doc.annotations.get(i) else {
+            return;
+        };
+        let mut new = ann.clone();
+        let color = ann.label_color();
+        new.text_style = edit.template.text_style;
+        if let Some(label) = &mut new.dimension_label {
+            label.text = text;
+            label.size = edit.size;
+            if edit.color != color {
+                label.color = (edit.color != new.color).then_some(edit.color);
+            }
+        }
+        if &new != ann {
+            self.checkpoint();
+            self.doc.annotations[i] = new;
+            self.changed();
+        }
+        self.selected = Some(i);
     }
 
     /// Clic avec l'outil texte ou bulle : modifie celui qu'on touche, sinon en
@@ -771,7 +896,27 @@ impl Editor {
                 ),
                 _,
             ) => Some(index),
+            // Texte d'une cote : la cote reste affichée, sans son texte.
+            (
+                None,
+                Some(TextEditing {
+                    kind: TextKind::Label,
+                    ..
+                }),
+            ) => None,
             (None, Some(TextEditing { index: Some(i), .. })) => Some(*i),
+            _ => None,
+        }
+    }
+
+    /// Cote dont on tape le texte.
+    fn editing_label(&self) -> Option<usize> {
+        match &self.text {
+            Some(TextEditing {
+                kind: TextKind::Label,
+                index,
+                ..
+            }) => *index,
             _ => None,
         }
     }
@@ -834,18 +979,49 @@ impl Editor {
         }
     }
 
+    /// Texte tapé dans la cote en cours de saisie.
+    fn typed_label(&self) -> Option<String> {
+        self.editing_label()?;
+        self.text.as_ref().map(|t| t.text.clone())
+    }
+
+    /// Le rendu affiché n'est plus à jour (annotations masquées, ou texte de cote
+    /// tapé depuis).
+    fn needs_render(&self) -> bool {
+        self.rendered.as_ref() != Some(&self.hidden_all())
+            || self.rendered_label != self.typed_label()
+    }
+
     fn refresh_texture(&mut self, ctx: &egui::Context) {
         let hidden = self.hidden_all();
-        if self.rendered.as_ref() == Some(&hidden) && self.texture.is_some() {
+        if !self.needs_render() && self.texture.is_some() {
             return;
         }
+        let typed = self.typed_label();
         let shown: Vec<Annotation> = self
             .doc
             .annotations
             .iter()
             .enumerate()
             .filter(|(i, _)| !hidden.contains(i))
-            .map(|(_, a)| a.clone())
+            .map(|(i, a)| {
+                let mut a = a.clone();
+                // Cote dont on tape le texte : la saisie s'affiche par-dessus. Le
+                // texte est dessiné invisible, pour que le trait s'écarte sous lui
+                // (un peu de place dès la première lettre).
+                if self.editing_label() == Some(i)
+                    && let Some(label) = &mut a.dimension_label
+                {
+                    let typed = typed.as_deref().unwrap_or_default();
+                    label.text = if typed.trim().is_empty() {
+                        "M".into()
+                    } else {
+                        typed.into()
+                    };
+                    label.color = Some(crate::model::Rgba(0, 0, 0, 0));
+                }
+                a
+            })
             .collect();
         // Le document tel qu'enregistré (bandeau compris), moins ce qui est masqué.
         let mut doc = self.doc.clone();
@@ -865,6 +1041,7 @@ impl Editor {
         }
         self.composite = Some(img);
         self.rendered = Some(hidden);
+        self.rendered_label = typed;
     }
 
     // --- Clavier ----------------------------------------------------------------
@@ -895,9 +1072,11 @@ impl Editor {
             Open,
             Fullscreen,
             FinishPolygon,
+            Nudge(f32, f32),
         }
         let mut acts = Vec::new();
         let drawing_polygon = self.poly.is_some();
+        let has_selection = self.drag.is_none() && !self.selection().is_empty();
         ctx.input_mut(|i| {
             if i.events.iter().any(|e| matches!(e, egui::Event::Copy)) {
                 acts.push(Act::Copy);
@@ -924,6 +1103,22 @@ impl Editor {
             }
             if drawing_polygon && i.consume_key(Modifiers::NONE, Key::Enter) {
                 acts.push(Act::FinishPolygon);
+            }
+            // Flèches : la sélection bouge d'un pixel (⇧ : dix).
+            if has_selection {
+                for (key, dx, dy) in [
+                    (Key::ArrowLeft, -1.0, 0.0),
+                    (Key::ArrowRight, 1.0, 0.0),
+                    (Key::ArrowUp, 0.0, -1.0),
+                    (Key::ArrowDown, 0.0, 1.0),
+                ] {
+                    if i.consume_key(Modifiers::NONE, key) {
+                        acts.push(Act::Nudge(dx, dy));
+                    }
+                    if i.consume_key(Modifiers::SHIFT, key) {
+                        acts.push(Act::Nudge(dx * 10.0, dy * 10.0));
+                    }
+                }
             }
             let cmd = Modifiers::COMMAND;
             for (mods, key, act) in [
@@ -962,7 +1157,7 @@ impl Editor {
             match act {
                 Act::Tool(t) => self.set_tool(t),
                 Act::Size(s) => {
-                    self.style.size = s;
+                    self.style.set_size(s);
                     self.force_size = true;
                     self.style_changed();
                 }
@@ -994,6 +1189,9 @@ impl Editor {
                         }
                     }
                 }
+                // Une forme sélectionnée : ⌘C la copie (à coller ici, ou en image
+                // ailleurs) ; sinon, l'image entière comme avant.
+                Act::Copy if !self.selection().is_empty() => self.copy_annotations(),
                 Act::Copy => self.copy(),
                 Act::Save => self.save(),
                 Act::Fit => self.zoom = None,
@@ -1008,8 +1206,32 @@ impl Editor {
                 Act::Open => self.open_dialog(ctx),
                 Act::Fullscreen => extras::toggle_fullscreen(ctx),
                 Act::FinishPolygon => self.finish_polygon(),
+                Act::Nudge(dx, dy) => self.nudge(dx, dy),
             }
         }
+    }
+
+    /// Déplace la sélection de (`dx`, `dy`) pixels de l'image. Les appuis qui se
+    /// suivent (moins d'une seconde d'écart) s'annulent d'un seul ⌘Z.
+    fn nudge(&mut self, dx: f32, dy: f32) {
+        let sel = self.selection();
+        if sel.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let again = self
+            .nudged_at
+            .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1));
+        if !again {
+            self.checkpoint();
+        }
+        self.nudged_at = Some(now);
+        for i in sel {
+            if let Some(a) = self.doc.annotations.get_mut(i) {
+                a.translate(dx, dy);
+            }
+        }
+        self.changed();
     }
 
     fn set_tool(&mut self, tool: Tool) {
@@ -1023,6 +1245,10 @@ impl Editor {
 
     fn canvas(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        // Après une modification : la zone suit les annotations qui dépassent.
+        if self.rendered.is_none() && self.fit_armed {
+            self.fit_canvas();
+        }
         self.refresh_texture(&ctx);
         let avail = ui.available_rect_before_wrap();
         // Hauteur affichée : l'image et le bandeau des propriétés au-dessus.
@@ -1085,8 +1311,19 @@ impl Editor {
                     if self.drag.is_none() {
                         preview::selection(&painter, view.rect(ann.bounds(render::text_size)));
                     }
-                    let points: Vec<_> = ann.handles().iter().map(|p| view.to_screen(*p)).collect();
-                    preview::handles(&painter, &points);
+                    // Les poignées de rotation (textes) se distinguent : bleues, avec
+                    // une flèche circulaire.
+                    let (turn, plain): (Vec<_>, Vec<_>) = ann
+                        .handles()
+                        .iter()
+                        .enumerate()
+                        .map(|(k, p)| (ann.is_rotation_handle(k), view.to_screen(*p)))
+                        .partition(|(turn, _)| *turn);
+                    let plain: Vec<_> = plain.into_iter().map(|(_, p)| p).collect();
+                    preview::handles(&painter, &plain);
+                    for (_, p) in turn {
+                        preview::rotation_handle(&painter, p);
+                    }
                 }
                 self.paint_frame(&ctx, &painter, view);
                 self.text_box(ui, &painter, view);
@@ -1155,10 +1392,10 @@ impl Editor {
         if response.double_clicked()
             && let Some(p) = pos
             && let Some(i) = self.hit(view.to_image(p), view.scale)
-            && matches!(
+            && (matches!(
                 self.doc.annotations[i].shape,
                 Shape::Text { .. } | Shape::Bubble { .. }
-            )
+            ) || self.doc.annotations[i].dimension_label.is_some())
         {
             self.start_text(Pt::default(), Some(i), TextKind::Plain { boxed: false });
             return;
@@ -1288,6 +1525,10 @@ impl Editor {
                         self.stretch(index, handle - frame::FIRST, pt, shift);
                     } else if let Some(ann) = self.doc.annotations.get_mut(index) {
                         ann.move_handle(handle, pt);
+                        // Rotation d'un texte : Maj, par pas de 15°.
+                        if shift {
+                            ann.snap_rotation(handle, 15.0);
+                        }
                     }
                     self.drag = Some(Drag::Handle {
                         index,
@@ -1319,12 +1560,19 @@ impl Editor {
                         // (courber une flèche, placer la loupe).
                         self.selected = Some(index);
                         self.changed();
+                        // Cote avec texte : on tape son texte tout de suite.
+                        if self.doc.annotations[index].dimension_label.is_some() {
+                            self.start_text(Pt::default(), Some(index), TextKind::Label);
+                        }
                     }
                 }
                 Some(Drag::Move { moved: false, .. } | Drag::Handle { moved: false, .. }) => {
                     self.undo.pop();
                 }
-                Some(Drag::Move { .. } | Drag::Handle { .. }) => self.changed(),
+                Some(Drag::Move { .. } | Drag::Handle { .. }) => {
+                    // Forme posée en dehors : la zone s'ajuste (`fit_canvas`).
+                    self.changed();
+                }
                 Some(Drag::Bubble { tip, end }) => {
                     let m = self.metrics();
                     if tip.dist(end) < m.text {
@@ -1426,7 +1674,7 @@ impl Editor {
         // Texte à largeur réglée : retours à la ligne automatiques.
         let wrap_width = match edit.kind {
             TextKind::Plain { .. } => edit.template.text_width,
-            TextKind::Bubble { .. } => None,
+            TextKind::Bubble { .. } | TextKind::Label => None,
         };
         let framed = match edit.kind {
             TextKind::Plain { boxed } => boxed.then(|| {
@@ -1444,21 +1692,43 @@ impl Editor {
                     max: edit.at.offset(w + px, h + py),
                 }
             }),
-            TextKind::Bubble { .. } if edit.template.bubble != crate::model::BubbleKind::Tail => {
-                Some(bubble_box(edit.at, shown, edit.size, &measure))
-            }
             TextKind::Bubble { tail } => {
-                let b = bubble_box(edit.at, shown, edit.size, &measure);
-                let tip = view.to_screen(tail);
-                let c = view.to_screen(b.center());
-                let side = (tip - c).normalized().rot90() * edit.size * 0.45 * view.scale;
-                painter.add(egui::Shape::convex_polygon(
-                    vec![c + side, tip, c - side],
-                    preview::color32(edit.color),
-                    Stroke::NONE,
-                ));
+                // Cadre de la bulle en cours de frappe, à sa taille choisie s'il en a une.
+                let mut bubble = edit.template.clone();
+                bubble.shape = Shape::Bubble {
+                    at: edit.at,
+                    text: shown.to_owned(),
+                    size: edit.size,
+                    tail,
+                };
+                let b = bubble
+                    .bubble_frame(&measure)
+                    .unwrap_or_else(|| bubble_box(edit.at, shown, edit.size, &measure));
+                if edit.template.bubble == crate::model::BubbleKind::Tail {
+                    let tip = view.to_screen(tail);
+                    let c = view.to_screen(b.center());
+                    let tail_color = preview::color32(
+                        edit.template
+                            .piece(crate::model::Piece::Pointer)
+                            .paint(edit.color),
+                    );
+                    if matches!(
+                        edit.template.bubble_tail,
+                        crate::model::StepTail::Line | crate::model::StepTail::Arrow
+                    ) {
+                        painter.line_segment([c, tip], Stroke::new(2.0, tail_color));
+                    } else {
+                        let side = (tip - c).normalized().rot90() * edit.size * 0.45 * view.scale;
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![c + side, tip, c - side],
+                            tail_color,
+                            Stroke::NONE,
+                        ));
+                    }
+                }
                 Some(b)
             }
+            TextKind::Label => None,
         };
         let text_color = match framed {
             Some(b) => {
@@ -1556,14 +1826,7 @@ impl eframe::App for Editor {
                 )
                 .show(ui, |ui| self.toolbar(ui));
         }
-        egui::Panel::top("options")
-            .frame(
-                Frame::new()
-                    .fill(theme::BG)
-                    .inner_margin(Margin::symmetric(12, air(6.0))),
-            )
-            .show_separator_line(false)
-            .show(ui, |ui| self.options_bar(ui));
+        self.options_panel(ui, air(6.0));
         bars::set_scale(1.0);
         egui::Panel::bottom("status")
             .frame(
@@ -1599,7 +1862,7 @@ impl eframe::App for Editor {
         // Une retouche faite pendant ce passage (curseur d'« Options de dessin »,
         // fin d'un glissement, panneau…) n'est rendue qu'au suivant : on le demande
         // tout de suite, sans attendre un mouvement de la souris.
-        if self.rendered.as_ref() != Some(&self.hidden_all()) {
+        if self.needs_render() {
             ctx.request_repaint();
         }
     }

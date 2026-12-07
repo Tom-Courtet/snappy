@@ -10,8 +10,8 @@ use egui::{
 };
 
 use crate::model::{
-    Annotation, ArrowStyle, Bounds, Pt, Rgba, Shape, arrow_points, bend_control, step_radius,
-    text_padding,
+    Annotation, ArrowStyle, Bounds, Piece, Pt, Rgba, Shape, arrow_points, bend_control,
+    step_radius, text_padding,
 };
 use crate::render;
 use crate::ui::theme;
@@ -95,22 +95,17 @@ pub fn paint(painter: &Painter, view: View, ann: &Annotation) {
         Shape::Line { from, to } => {
             painter.line_segment([view.to_screen(*from), view.to_screen(*to)], stroke);
         }
+        Shape::Arrow { style, .. } if style.is_dimension() => dimension(painter, view, ann),
         Shape::Arrow {
             from,
             to,
             style,
             bend,
-            ends,
-        } => arrow(
-            painter,
-            view,
-            *from,
-            *to,
-            *style,
-            (*bend, *ends),
-            ann.width,
-            color,
-        ),
+            ..
+        } => {
+            arrow(painter, view, *from, *to, *style, *bend, ann.width, color);
+            arrow_label(painter, view, ann);
+        }
         Shape::Rect { a, b, radius } => {
             let r = rect(*a, *b);
             let corner = CornerRadius::same((radius * s).min(255.0) as u8);
@@ -166,6 +161,39 @@ pub fn paint(painter: &Painter, view: View, ann: &Annotation) {
         } => {
             let measure = crate::fonts::styled(&ann.text_style, &render::text_size);
             let shown = ann.shown_text(text, *size, &measure);
+            if let Some(turn) = ann.text_turn(render::text_size).filter(|_| ann.is_turned()) {
+                // Texte tourné : fond en polygone (sans arrondi), texte tourné.
+                let text_color = if *boxed {
+                    let corners: Vec<Pos2> =
+                        turn.corners().iter().map(|p| view.to_screen(*p)).collect();
+                    painter.add(EShape::convex_polygon(corners, color, Stroke::NONE));
+                    color32(ann.color.contrast())
+                } else {
+                    color
+                };
+                let galley = painter.layout_no_wrap(
+                    shown.into_owned(),
+                    text_font(painter.ctx(), &ann.text_style, size * s),
+                    text_color,
+                );
+                let (sin, cos) = turn.angle.sin_cos();
+                // Coin haut gauche du texte (dans le fond, s'il y en a un), tourné.
+                let pad = if *boxed {
+                    text_padding(*size)
+                } else {
+                    (0.0, 0.0)
+                };
+                let (dx, dy) = (
+                    (-turn.width / 2.0 + pad.0) * s,
+                    (-turn.height / 2.0 + pad.1) * s,
+                );
+                let pos = view.to_screen(turn.center)
+                    + Vec2::new(dx * cos - dy * sin, dx * sin + dy * cos);
+                painter.add(
+                    egui::epaint::TextShape::new(pos, galley, text_color).with_angle(turn.angle),
+                );
+                return;
+            }
             let text_color = if *boxed {
                 let (w, h) = ann.text_block(text, *size, &measure);
                 let (px, py) = text_padding(*size);
@@ -196,21 +224,53 @@ pub fn paint(painter: &Painter, view: View, ann: &Annotation) {
             size,
             tail,
         } => {
-            let b = crate::model::bubble_box(
-                *at,
-                text,
-                *size,
-                &crate::fonts::styled(&ann.text_style, &render::text_size),
-            );
+            use crate::model::StepTail;
+            let b = ann
+                .bubble_frame(render::text_size)
+                .unwrap_or_else(|| crate::model::bubble_box(*at, text, *size, &render::text_size));
+            let tail_part = ann.piece(Piece::Pointer);
             if ann.bubble == crate::model::BubbleKind::Tail {
-                pointer(painter, view, b.center(), *tail, size * 0.9, color);
+                let tail_color = color32(tail_part.paint(ann.color));
+                match ann.bubble_tail {
+                    StepTail::Line | StepTail::Arrow => {
+                        let w = tail_part.width.unwrap_or((ann.width * 0.6).max(2.0));
+                        painter.line_segment(
+                            [view.to_screen(b.center()), view.to_screen(*tail)],
+                            Stroke::new((w * s).max(1.0), tail_color),
+                        );
+                    }
+                    _ => {
+                        let width = tail_part.size.unwrap_or((size * 0.9).min(b.width() / 3.0));
+                        // Sans réglage, la pointe suit le fond (opacité comprise).
+                        let tail_color = if tail_part.color.is_none() && tail_part.opacity.is_none()
+                        {
+                            color32(ann.piece(Piece::Body).paint(ann.color))
+                        } else {
+                            tail_color
+                        };
+                        pointer(painter, view, b.center(), *tail, width, tail_color);
+                    }
+                }
             }
-            painter.rect_filled(
-                view.rect(b),
-                CornerRadius::same((size * 0.45 * s).min(255.0) as u8),
-                color,
-            );
-            let text_color = color32(ann.color.contrast());
+            let corner = ann.piece(Piece::Body).radius.unwrap_or(size * 0.45);
+            let radius = CornerRadius::same((corner * s).min(255.0) as u8);
+            let fill = color32(ann.piece(Piece::Body).paint(ann.color));
+            painter.rect_filled(view.rect(b), radius, fill);
+            let outline = ann.piece(Piece::Outline);
+            let ow = outline.width.unwrap_or(if outline.color.is_some() {
+                ann.width.max(2.0)
+            } else {
+                0.0
+            });
+            if ow > 0.0 {
+                painter.rect_stroke(
+                    view.rect(b),
+                    radius,
+                    Stroke::new(ow * s, color32(outline.paint(ann.color.contrast()))),
+                    StrokeKind::Outside,
+                );
+            }
+            let text_color = color32(ann.piece(Piece::Text).paint(ann.color.contrast()));
             painter.text(
                 view.to_screen(*at),
                 Align2::LEFT_TOP,
@@ -221,13 +281,17 @@ pub fn paint(painter: &Painter, view: View, ann: &Annotation) {
         }
         Shape::Step { at, number, tail } => {
             use crate::model::StepTail;
-            let r = step_radius(ann.width);
+            let (r, number_size) = ann
+                .step_metrics(render::text_size)
+                .unwrap_or((step_radius(ann.width), step_radius(ann.width) * 1.15));
+            let disc = color32(ann.piece(Piece::Body).paint(ann.color));
+            let color = color32(ann.piece(Piece::Pointer).paint(ann.color));
             match (ann.step_tail, tail) {
                 (StepTail::Pin, _) => pointer(
                     painter,
                     view,
                     *at,
-                    crate::model::pin_tip(*at, ann.width),
+                    crate::model::pin_tip(*at, r),
                     r * 1.5,
                     color,
                 ),
@@ -241,13 +305,27 @@ pub fn paint(painter: &Painter, view: View, ann: &Annotation) {
                 }
             }
             let c = view.to_screen(*at);
-            painter.circle_filled(c, r * s, color);
+            painter.circle_filled(c, r * s, disc);
+            let outline = ann.piece(Piece::Outline);
+            let ow = outline.width.unwrap_or((r * 0.12).max(1.5));
+            if ow > 0.0 {
+                let ring = ann.color.contrast();
+                let ring = outline.paint(
+                    outline
+                        .color
+                        .unwrap_or(crate::model::Rgba(ring.0, ring.1, ring.2, 200)),
+                );
+                painter.circle_stroke(c, r * s, Stroke::new(ow * s, color32(ring)));
+            }
             painter.text(
                 c,
                 Align2::CENTER_CENTER,
                 crate::model::step_label(*number, ann.step_format),
-                theme::strong(r * s * 1.15),
-                color32(ann.text_color.unwrap_or_else(|| ann.color.contrast())),
+                theme::strong(number_size * s),
+                color32(
+                    ann.piece(Piece::Text)
+                        .paint(ann.text_color.unwrap_or_else(|| ann.color.contrast())),
+                ),
             );
         }
         Shape::Magnifier {
@@ -299,8 +377,15 @@ pub fn paint(painter: &Painter, view: View, ann: &Annotation) {
             }
             painter.add(EShape::line(pts, stroke));
         }
-        Shape::Bracket { a, b, .. } => {
-            painter.rect_stroke(rect(*a, *b), 4.0, stroke, StrokeKind::Middle);
+        Shape::Bracket { a, b, side } => {
+            // L'accolade elle-même, en petits segments.
+            let pts: Vec<Pos2> = render::bracket_points(Bounds::from_corners(*a, *b), *side)
+                .into_iter()
+                .map(|p| view.to_screen(p))
+                .collect();
+            if pts.len() >= 2 {
+                painter.add(EShape::line(pts, stroke));
+            }
         }
         Shape::Image { a, b, .. } => {
             let r = rect(*a, *b);
@@ -355,55 +440,12 @@ fn arrow(
     from: Pt,
     to: Pt,
     style: ArrowStyle,
-    (bend, ends): (Option<Pt>, crate::model::DimensionEnds),
+    bend: Option<Pt>,
     width: f32,
     color: Color32,
 ) {
-    let dim = crate::model::Dimension::new(from, to, bend, ends, width);
     let len = from.dist(to);
     if len < 0.5 {
-        return;
-    }
-    if style.is_dimension() {
-        let thin = Stroke::new((width * 0.5 * view.scale).max(1.0), color);
-        for [a, b] in dim.extensions() {
-            painter.line_segment([view.to_screen(a), view.to_screen(b)], thin);
-        }
-    }
-    if style == ArrowStyle::Dimension {
-        arrow(
-            painter,
-            view,
-            from,
-            to,
-            ArrowStyle::Double,
-            (None, Default::default()),
-            width,
-            color,
-        );
-        return;
-    }
-    if style == ArrowStyle::Inward {
-        // Cote par l'extérieur : trait prolongé, pointes vers l'intérieur.
-        let [a, b] = dim.line();
-        painter.line_segment(
-            [view.to_screen(a), view.to_screen(b)],
-            Stroke::new((width * view.scale).max(1.0), color),
-        );
-        let head = dim.head;
-        for (tip, back) in [(from, a), (to, b)] {
-            let d = tip.dist(back).max(1e-3);
-            let (ux, uy) = ((tip.x - back.x) / d, (tip.y - back.y) / d);
-            let half = head * 0.6;
-            let base = Pt::new(tip.x - ux * head, tip.y - uy * head);
-            let pts = [
-                tip,
-                Pt::new(base.x - uy * half, base.y + ux * half),
-                Pt::new(base.x + uy * half, base.y - ux * half),
-            ];
-            let pts = pts.iter().map(|p| view.to_screen(*p)).collect();
-            painter.add(EShape::convex_polygon(pts, color, Stroke::NONE));
-        }
         return;
     }
     let bend = if style == ArrowStyle::Big { None } else { bend };
@@ -452,6 +494,68 @@ fn arrow(
     }
 }
 
+/// Cote : lignes de rappel à leurs réglages, trait coupé sous le texte, pointes et
+/// texte orienté comme la cote (voir `render::draw_dimension`).
+fn dimension(painter: &Painter, view: View, ann: &Annotation) {
+    let Some((dim, style)) = ann.dimension() else {
+        return;
+    };
+    let (from, to, width) = (dim.from, dim.to, ann.width);
+    let color = color32(ann.color);
+    let len = from.dist(to);
+    if len < 0.5 {
+        return;
+    }
+    for (side, [a, b]) in dim.extensions().into_iter().enumerate() {
+        let (lines_color, lines_width, _) = ann.extension_paint(side);
+        let thin = Stroke::new((lines_width * view.scale).max(1.0), color32(lines_color));
+        painter.line_segment([view.to_screen(a), view.to_screen(b)], thin);
+    }
+    let gap = ann.label_gap(render::text_size);
+    let shaft = Stroke::new((width * view.scale).max(1.0), color);
+    let (ux, uy) = ((to.x - from.x) / len, (to.y - from.y) / len);
+    let tip = |tip: Pt, (ux, uy): (f32, f32), head: f32| {
+        let half = head * 0.6;
+        let base = Pt::new(tip.x - ux * head, tip.y - uy * head);
+        let pts = [
+            tip,
+            Pt::new(base.x - uy * half, base.y + ux * half),
+            Pt::new(base.x + uy * half, base.y - ux * half),
+        ];
+        let pts = pts.iter().map(|p| view.to_screen(*p)).collect();
+        painter.add(EShape::convex_polygon(pts, color, Stroke::NONE));
+    };
+    let (line, head, dirs) = if style == ArrowStyle::Dimension {
+        // Comme une double pointe, toujours droite.
+        let head = (width * 4.0).max(12.0).min(len * 0.5);
+        ([from, to], head, [(-ux, -uy), (ux, uy)])
+    } else {
+        // Cote par l'extérieur : trait prolongé, pointes vers l'intérieur.
+        (dim.line(), dim.head, [(ux, uy), (-ux, -uy)])
+    };
+    for [a, b] in dim.cut(line[0], line[1], gap) {
+        painter.line_segment([view.to_screen(a), view.to_screen(b)], shaft);
+    }
+    tip(from, dirs[0], head);
+    tip(to, dirs[1], head);
+    arrow_label(painter, view, ann);
+}
+
+/// Texte d'une flèche (cote ou non), orienté comme elle.
+fn arrow_label(painter: &Painter, view: View, ann: &Annotation) {
+    if let (Some(label), Some(b)) = (ann.labelled(), ann.label_box(render::text_size)) {
+        let font = text_font(painter.ctx(), &ann.text_style, label.size * view.scale);
+        let galley = painter.layout_no_wrap(label.text.clone(), font, color32(ann.label_color()));
+        let (hx, hy) = (galley.size().x / 2.0, galley.size().y / 2.0);
+        let (sin, cos) = b.angle.sin_cos();
+        let pos = view.to_screen(b.center) + Vec2::new(-hx * cos + hy * sin, -hx * sin - hy * cos);
+        painter.add(
+            egui::epaint::TextShape::new(pos, galley, color32(ann.label_color()))
+                .with_angle(b.angle),
+        );
+    }
+}
+
 /// Cadre pointillé autour de l'annotation sélectionnée.
 pub fn selection(painter: &Painter, rect: Rect) {
     let r = rect.expand(4.0);
@@ -491,6 +595,34 @@ pub fn handles(painter: &Painter, points: &[Pos2]) {
         painter.circle_filled(*p, HANDLE_RADIUS, theme::ACCENT_2);
         painter.circle_stroke(*p, HANDLE_RADIUS, Stroke::new(1.5, Color32::BLACK));
     }
+}
+
+/// Couleur des poignées de rotation (bleu), distincte des autres poignées.
+pub const ROTATION_COLOR: Color32 = Color32::from_rgb(0x0A, 0x84, 0xFF);
+
+/// Poignée de rotation : rond bleu, un peu plus grand, marqué d'une flèche
+/// circulaire blanche.
+pub fn rotation_handle(painter: &Painter, c: Pos2) {
+    let r = HANDLE_RADIUS + 2.5;
+    painter.circle_filled(c, r, ROTATION_COLOR);
+    painter.circle_stroke(c, r, Stroke::new(1.5, Color32::BLACK));
+    // Arc de trois quarts de tour, sens horaire, pointe au bout.
+    let arc = r * 0.55;
+    let stroke = Stroke::new(1.6, Color32::WHITE);
+    let start = -std::f32::consts::FRAC_PI_2 + 0.5;
+    let end = start + std::f32::consts::PI * 1.5;
+    let at = |a: f32| c + Vec2::new(a.cos(), a.sin()) * arc;
+    let points: Vec<Pos2> = (0..=16)
+        .map(|k| at(start + (end - start) * k as f32 / 16.0))
+        .collect();
+    painter.add(EShape::line(points, stroke));
+    // Pointe : tangente à la fin de l'arc (sens horaire).
+    let tip = at(end);
+    let tangent = Vec2::new(-end.sin(), end.cos());
+    let normal = Vec2::new(end.cos(), end.sin());
+    let head = r * 0.45;
+    painter.line_segment([tip, tip - tangent * head + normal * head * 0.7], stroke);
+    painter.line_segment([tip, tip - tangent * head - normal * head * 0.7], stroke);
 }
 
 // --- Lot « Éditeur : annotations » -----------------------------------------------------
